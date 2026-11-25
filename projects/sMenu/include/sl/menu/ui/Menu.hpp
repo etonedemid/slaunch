@@ -274,7 +274,7 @@ namespace sl::menu::ui {
                             MiiPicker };
         enum class Dialog { None, ConfirmCloseForLaunch, ConfirmCloseGame, ConfirmPower,
                             ConfirmRetroArch, ConfirmDelete, ConfirmUpdate,
-                            ConfirmImport, ConfirmImportDiscord,
+                            ConfirmImport, ConfirmImportDiscord, ConfirmUninstall,
                             CrashReport,    // a notice: one OK, no choice
                             ImportDone };   // a notice too, whose OK restarts the menu
         bool DialogIsNotice() const { return m_dialog == Dialog::CrashReport || m_dialog == Dialog::ImportDone; }
@@ -1781,6 +1781,8 @@ namespace sl::menu::ui {
         int m_font_preview = -1; // index currently loaded into the gfx alt slot
 
         u64 m_pending_launch = 0;
+        u64 m_uninstall_app  = 0;   // the game ConfirmUninstall asks about
+        void UninstallGame();
         int m_dialog_cursor  = 0; // 0 = Yes, 1 = No
 
         u64        m_suspended = 0;
