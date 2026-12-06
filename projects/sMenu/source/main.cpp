@@ -204,6 +204,14 @@ static constexpr const char *IconCacheDir = "sdmc:/slaunch/cache/icons";
 // Titles come from the loader's registry, which also holds plugins' virtual
 // titles, and decodes the compressed names of firmware 21+. Icons still land in
 // the cache the layouts load them from. Not thread-safe: main thread only.
+//
+// The loader answers an icon's size by reading the title's whole control data
+// from NS, and NS keeps only a few dozen of those cached: with more titles than
+// that, asking for every icon on each reload missed every time and froze the
+// menu for seconds after closing a game (issue #25). So an icon is asked for
+// only when its file is missing, or when NS's record of the title has changed
+// since this run last looked (an update installed while the menu was up).
+static std::unordered_map<u64, u64> g_IconStamp;   // title id -> record's last_updated
 static std::vector<menu::ui::AppEntry> LoadAppEntries() {
     std::vector<u64> ids;
     const int count = qext_title_count();
@@ -214,6 +222,12 @@ static std::vector<menu::ui::AppEntry> LoadAppEntries() {
     std::unordered_map<u64, u32> flags;
     for (size_t i = 0; i < views.size() && i < ids.size(); i++)
         flags[ids[i]] = *reinterpret_cast<const u32*>(reinterpret_cast<const u8*>(&views[i]) + 0xC);
+    std::unordered_map<u64, u64> stamps;
+    {
+        std::vector<NsApplicationRecord> records;
+        os::ListApplicationRecords(records);
+        for (const NsApplicationRecord &r : records) stamps[r.application_id] = r.last_updated;
+    }
 
     mkdir("sdmc:/slaunch", 0777);
     mkdir("sdmc:/slaunch/cache", 0777);
@@ -230,14 +244,21 @@ static std::vector<menu::ui::AppEntry> LoadAppEntries() {
 
         char path[64];
         snprintf(path, sizeof(path), "%s/%016llX.jpg", IconCacheDir, (unsigned long long)id);
-        const int size = qext_title_icon_size(i);
-        struct stat st;
-        if (size > 0 && (stat(path, &st) != 0 || st.st_size != size)) {
-            icon.resize(size);
-            const int got = qext_title_icon(i, icon.data(), size);
-            if (got > 0) {
-                if (FILE *fp = fopen(path, "wb")) { fwrite(icon.data(), 1, got, fp); fclose(fp); }
+        const auto sf = stamps.find(id);
+        const u64 stamp = sf == stamps.end() ? 0 : sf->second;
+        const auto seen = g_IconStamp.find(id);
+        if (seen == g_IconStamp.end() || seen->second != stamp) {   // else checked already, unchanged
+            struct stat st;
+            const bool have = stat(path, &st) == 0;
+            const int size = have && seen == g_IconStamp.end() ? 0 : qext_title_icon_size(i);
+            if (size > 0 && (!have || st.st_size != size)) {
+                icon.resize(size);
+                const int got = qext_title_icon(i, icon.data(), size);
+                if (got > 0) {
+                    if (FILE *fp = fopen(path, "wb")) { fwrite(icon.data(), 1, got, fp); fclose(fp); }
+                }
             }
+            g_IconStamp[id] = stamp;
         }
         const auto f = flags.find(id);
         const u32 fl = f == flags.end() ? 0 : f->second;
@@ -561,10 +582,22 @@ static void HandOff(u64 game = 0) {
     if (g_UI) g_UI->DiscordSuspend(game);
     menu::usb::MtpStop();
     appletSetAutoSleepDisabled(false);
-    if (MIX_Mixer *m = menu::audio::Mixer()) MIX_PauseAllTracks(m);
+    // Close the audio device, not just pause it: a game that starts with the
+    // menu's audio renderer still open can take the audio service down (fatal
+    // 2162-0002, issue #38). A launch has already closed it, before it asked.
+    menu::audio::SuspendOutput();
+}
+// In-process a reboot, shutdown or payload request only comes back if it
+// failed, after closing the game: the menu stays up and says why.
+static void PowerReturned(bool &has_suspended, u64 &suspended_id) {
+    suspended_id  = qext_suspended_title();
+    has_suspended = suspended_id != 0;
+    if (!has_suspended) g_UI->ClearSuspendedApp();
+    g_UI->ShowPendingError();
 }
 #else
 static void HandOff(u64 = 0) { g_Running = false; }
+static void PowerReturned(bool &, u64 &) { HandOff(); }
 #endif
 
 static void DispatchAction(Menu::Action action, u64 launch_id,
@@ -572,6 +605,7 @@ static void DispatchAction(Menu::Action action, u64 launch_id,
     switch (action) {
         case Menu::Action::LaunchApp:
             RecordLaunch(launch_id, nullptr);
+            menu::audio::SuspendOutput();   // before the game can start (HandOff)
             if (has_suspended && launch_id == suspended_id)
                 menu::smi::ResumeApp();
             else
@@ -580,6 +614,7 @@ static void DispatchAction(Menu::Action action, u64 launch_id,
             break;
         case Menu::Action::ResumeApp:
             RecordLaunch(suspended_id, nullptr);
+            menu::audio::SuspendOutput();
             menu::smi::ResumeApp();
             HandOff(suspended_id);
             break;
@@ -596,7 +631,6 @@ static void DispatchAction(Menu::Action action, u64 launch_id,
             break;
         case Menu::Action::OpenUserPage:     menu::smi::OpenUserPage();     HandOff(); break;
         case Menu::Action::OpenNetConnect:   menu::smi::OpenNetConnect();   HandOff(); break;
-        case Menu::Action::OpenSystemSettings: menu::smi::OpenSystemSettings(); HandOff(); break;
         // The account picker, then the menu starts again as whoever was picked.
         case Menu::Action::SwitchUser: sl::smi::SendMenuCommand(sl::smi::SystemMessage::SwitchUser); break;
         case Menu::Action::OpenMiiEdit:      menu::smi::OpenMiiEdit();      HandOff(); break;
@@ -628,11 +662,11 @@ static void DispatchAction(Menu::Action action, u64 launch_id,
 #endif
             menu::smi::PowerSleep();
             break;
-        case Menu::Action::PowerReboot:      menu::smi::PowerReboot();      HandOff(); break;
-        case Menu::Action::PowerShutdown:    menu::smi::PowerShutdown();    HandOff(); break;
+        case Menu::Action::PowerReboot:      menu::smi::PowerReboot();      PowerReturned(has_suspended, suspended_id); break;
+        case Menu::Action::PowerShutdown:    menu::smi::PowerShutdown();    PowerReturned(has_suspended, suspended_id); break;
         case Menu::Action::PowerPayload:
             menu::smi::RebootToPayload(g_UI->PayloadPath().c_str());
-            HandOff();
+            PowerReturned(has_suspended, suspended_id);
             break;
         case Menu::Action::FinishSetup:
             MarkSetupDone();
@@ -1233,7 +1267,7 @@ int loop(void) {
         g_Suspended = false;
         g_UI->DiscordResume();
         if (g_UI->UsbTransfer()) menu::usb::MtpStart();
-        if (MIX_Mixer *m = menu::audio::Mixer()) MIX_ResumeAllTracks(m);
+        if (!menu::audio::ResumeOutput()) BootLog("audio: device did not open again: %s", SDL_GetError());
     }
     MenuFrame();
     if (menu::qext::WantsUnload()) {

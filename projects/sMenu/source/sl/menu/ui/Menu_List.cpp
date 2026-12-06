@@ -296,7 +296,7 @@ namespace sl::menu::ui {
                 } else {
                     const bool artful = game || it.kind == ItemKind::Homebrew;
                     SDL_Texture *src = !artful ? nullptr
-                                     : game ? m_icons.Get(it.app_id) : m_hb_icons.Get(it.hb_icon);
+                                     : game ? m_icons.Get(it.app_id) : ItemArt(it);
                     if (!src && game) src = FlowCover(it);   // box art will do
                     if (src || !artful) show(src ? m_gfx->Blurred(src, 32) : nullptr);
                 }

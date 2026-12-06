@@ -88,6 +88,12 @@ namespace sl::menu::ui {
             return Action::None;
         }
 #endif
+        if (m_screen == Screen::MetroGames && m_ui_mode == UiMode::Metro &&
+            !m_options_open && m_dialog == Dialog::None) {
+            if (phase == 0) { m_touch_start_x = x; m_touch_start_y = y; return Action::None; }
+            if (phase == 1) return Action::None;
+            return MetroGamesTap(m_touch_start_x, m_touch_start_y, x, y, out_app_id);
+        }
         // ---- on-screen keyboard: tap a key ----
         if (m_screen == Screen::Keyboard) {
             if (phase != 0) return Action::None;  // act on touch-down only
@@ -321,6 +327,8 @@ namespace sl::menu::ui {
                 const float before = ax.pos ? *ax.pos : 0.0f;
 
                 switch (m_ui_mode) {
+                    case UiMode::Metro:     // hubs change on the swipe's release
+                        break;
                     case UiMode::Line:      // horizontal cover carousel
                         m_scroll_pos = clamped(dragged(dx, kLinePitch), last);
                         m_cursor = (int)lroundf(m_scroll_pos);
@@ -410,7 +418,24 @@ namespace sl::menu::ui {
             // should settle where it was left instead of creeping on.
             if (std::abs(m_fling_vel) < kFlowFlingMin) m_fling_vel = 0.0f;
 
+            // Metro: a sideways swipe is the bumpers.
+            if (m_ui_mode == UiMode::Metro && was_scroll && !was_widget_drag) {
+                const int dx = x - m_touch_start_x, dy = y - m_touch_start_y;
+                m_touching = false; m_touch_widget = -1;
+                if (std::abs(dx) > 80 && std::abs(dx) > std::abs(dy)) {
+                    Action ma = Action::None;
+                    MetroNav(dx < 0 ? Btn::R : Btn::L, ma, out_app_id);
+                    return ma;
+                }
+                return Action::None;
+            }
             if (!was_widget_drag && !was_scroll) {
+                if (m_ui_mode == UiMode::Metro) {
+                    Action ma = Action::None;
+                    MetroTap(x, y, out_app_id, ma);
+                    m_touching = false; m_touch_widget = -1;
+                    return ma;
+                }
                 // XMB: a tap on the bar opens that category outright.
                 if (XmbModel()) {
                     const int c = m_ui_mode == UiMode::Blades ? BladesColAt(x, y)
@@ -558,7 +583,7 @@ namespace sl::menu::ui {
         if (m_ui_mode == UiMode::NXE)  return NxeItemAt(x, y);
         if (m_ui_mode == UiMode::Flow) return FlowItemAt(x, y);
         if (m_ui_mode == UiMode::Deck) return DeckItemAt(x, y);
-        if (m_ui_mode == UiMode::Metro) return -1;   // buttons only, for now
+        if (m_ui_mode == UiMode::Metro) return -1;   // MetroTap does its own hit test
         if (m_ui_mode == UiMode::Line) {
             const int idx = (int)lroundf(m_scroll_pos +
                                          (float)(x - gfx::Gfx::Width / 2) / (float)kLinePitch);

@@ -43,6 +43,7 @@ namespace sl::menu::ui {
         constexpr int kDcMediaW = 360, kDcMediaH = 220;
         constexpr size_t kDcMaxPictures = 200;
         constexpr long long kDcMaxUpload = 10ll << 20;   // Discord's limit without Nitro
+        static constexpr const char *kDcTokenFile = "sdmc:/slaunch/discord_token.txt";
         constexpr size_t kDcSheetBytes = 10u << 20;       // one animation's frames
         constexpr int kDcMaxFrames = 120, kDcSheetMax = 4096;
 
@@ -658,7 +659,10 @@ namespace sl::menu::ui {
                 it.avatarUrl = a.avatarUrl;
                 return true;
             },
-            [this] { PlayNotifySound(); });
+            // Silent: the menu's audio device is closed while a game runs (issue
+            // #38), so a chime would only wait in the mixer and sound late, on
+            // the way back to the menu.
+            nullptr);
     }
 #endif
 
@@ -878,15 +882,29 @@ namespace sl::menu::ui {
             return Action::None;
         }
 
+        // A token is ~72 characters: typed with a controller it rarely survives,
+        // so one pasted into kDcTokenFile on a PC is used first, then deleted.
+        auto token = [&] {
+            std::string t;
+            if (FILE *f = fopen(kDcTokenFile, "r")) {
+                char buf[512];
+                const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+                fclose(f);
+                t.assign(buf, n);
+                remove(kDcTokenFile);
+            }
+            if (t.find_first_not_of(" \t\r\n") != std::string::npos) s.signInWithUserToken(t);
+            else keyboard(sl::smi::Kb_DiscordToken);
+        };
         switch (s.state()) {
             case DiscordService::State::SignedOut:
                 if (b == Btn::A) s.startQrLogin();
-                if (b == Btn::Y) keyboard(sl::smi::Kb_DiscordToken);
+                if (b == Btn::Y) token();
                 if (b == Btn::B) leave();
                 return Action::None;
             case DiscordService::State::QrLogin:
                 if (b == Btn::A && !s.error().empty()) s.startQrLogin();   // it failed: again
-                if (b == Btn::Y && !s.error().empty()) keyboard(sl::smi::Kb_DiscordToken);
+                if (b == Btn::Y && !s.error().empty()) token();
                 if (b == Btn::B) s.cancelQrLogin();
                 return Action::None;
             case DiscordService::State::Failed:
@@ -1226,7 +1244,8 @@ namespace sl::menu::ui {
                 int y = 290;
                 for (const char *line : { T("sLaunch is an unofficial client. Discord may limit or close accounts"),
                                           T("that use third-party clients, so this is at your own risk."),
-                                          T("Your sign-in is kept on the SD card: slaunch/config/discord.json") }) {
+                                          T("Your sign-in is kept on the SD card: slaunch/config/discord.json"),
+                                          T("Token: paste it into slaunch/discord_token.txt from a PC, then press Y") }) {
                     m_gfx->TextCentered(FontSize::Small, W / 2, y, t.dim, line);
                     y += 32;
                 }

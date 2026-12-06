@@ -864,6 +864,7 @@ To=To
 USB file transfer on until restart - Switch Frame Tap loses USB=USB file transfer on until restart - Switch Frame Tap loses USB
 Update failed=Update failed
 Your sign-in is kept on the SD card: slaunch/config/discord.json=Your sign-in is kept on the SD card: slaunch/config/discord.json
+Token: paste it into slaunch/discord_token.txt from a PC, then press Y=Token: paste it into slaunch/discord_token.txt from a PC, then press Y
 checking for updates...=checking for updates...
 downloaded=downloaded
 not checked yet=not checked yet

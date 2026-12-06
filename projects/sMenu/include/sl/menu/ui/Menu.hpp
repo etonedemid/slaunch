@@ -146,7 +146,7 @@ namespace sl::menu::ui {
             OpenWebBrowser, OpenControllers, OpenHomebrewMenu,
             PowerSleep, PowerReboot, PowerShutdown, PowerPayload,
             LaunchHomebrew, LaunchHomebrewApp, FinishSetup, Quit,
-            OpenSystemSettings, SwitchUser,
+            SwitchUser,
         };
 
         // Path of the .nro to launch, valid when OnButton returns LaunchHomebrew[App].
@@ -731,6 +731,12 @@ namespace sl::menu::ui {
         void LoadNames();
         void SaveNames();
         const std::string *CustomName(u64 app_id) const;
+        SDL_Texture *HbCustomIcon(const MenuItem &it);
+        void DropHbCustom(const std::string &key);      // forget its picture so the next draw reloads it
+        std::string HbStem(const MenuItem &it) const;   // lowercase file name of the .nro or ROM, no extension
+        std::string m_pick_hb_stem, m_pick_hb_key;      // picker target is homebrew when the stem is set
+        static constexpr const char *kHbCustomDir = "sdmc:/slaunch/icons_custom/homebrew/";
+        std::unordered_map<std::string, std::string> m_hb_names;   // homebrew ItemKey -> custom name (hb_names.txt)
         void SetCustomName(u64 app_id, const char *name);
         void RenameSelected();      // software-keyboard rename of the selected game
 
@@ -1328,6 +1334,7 @@ namespace sl::menu::ui {
         // backdrop, so it leaves the hint line to the menu on top of it.
         bool  m_deck_backdrop  = false;
         std::unordered_map<std::string, SDL_Texture *> m_news_art;
+        u64 m_news_art_tick = 0;   // last card decode: one per frame, so a new feed fills in rather than stalls
 
         void DrawFlowMenu();        // Flow's Minus menu: everything that isn't a game
         void DrawFlowSettings();    // live tuning of the shelf layout
@@ -1491,6 +1498,10 @@ namespace sl::menu::ui {
         audio::Music   m_music;               // background menu music
         audio::Sound   m_sfx;                 // UI sound effects (nav, welcome)
         gfx::IconCache m_hb_icons;            // homebrew .nro icon cache
+        // Pictures dropped in sdmc:/slaunch/icons_custom/homebrew/, named after the
+        // .nro or ROM ("ftpd.png"): lowercase stem -> file name, scanned at start.
+        std::unordered_map<std::string, std::string> m_hb_custom_files;
+        std::unordered_map<std::string, SDL_Texture *> m_hb_custom;   // ItemKey -> picture (nullptr cached)
 
         // Custom icon packs: users drop PNGs (same names as built-in) into
         // sdmc:/slaunch/icon_packs/<pack_name>/.  Index 0 = "Built-in" (default).
@@ -1763,7 +1774,7 @@ namespace sl::menu::ui {
         enum MetroPanel { MP_Search, MP_Home, MP_Social, MP_Games, MP_Media, MP_Apps,
                           MP_Settings, MP_Count };
         enum MetroSpecial { MS_None, MS_Kind, MS_Pins, MS_Recent, MS_MyGames, MS_Search,
-                            MS_System, MS_About, MS_Gamer, MS_Spotlight };
+                            MS_About, MS_Gamer, MS_Spotlight };
         struct MetroTile {
             int x = 0, y = 0, w = 0, h = 0;   // panel space
             int item = -1;                    // m_items index, or -1
@@ -1772,6 +1783,8 @@ namespace sl::menu::ui {
             std::string caption;
         };
         void   MetroBuild(int panel, std::vector<MetroTile> &out) const;
+        void   MetroTap(int x, int y, u64 &out_app_id, Action &out);   // touch: focus, then open
+        Action MetroGamesTap(int x0, int y0, int x, int y, u64 &out_app_id);   // my games: tap, swipe
         void   MetroRecent(std::vector<int> &out) const;   // games, last played first
         int    MetroFindKind(ItemKind k) const;
         int    MetroPanelX(int panel) const;
@@ -1809,7 +1822,8 @@ namespace sl::menu::ui {
         int    m_metro_panel = MP_Home;
         int    m_metro_last[MP_Count] = {};   // focused tile, per panel
         bool   m_metro_hdr   = false;         // the pivot header has focus
-        float  m_metro_cam   = -1.0f;         // panel strip scroll; <0 = snap
+        static constexpr float kMetroSnap = -1e9f;   // a target can be below 0 (search)
+        float  m_metro_cam   = kMetroSnap;    // panel strip scroll; kMetroSnap = jump, no slide
         float  m_metro_hdr_x = 0.0f;
         u64    m_metro_focus_tick = 0;        // focus zoom starts here
         int    m_metro_spot  = 0;             // spotlight rotation
@@ -1903,7 +1917,7 @@ namespace sl::menu::ui {
         std::unordered_map<u64, SDL_Texture *> m_metro_fill;
         // The Guide: a panel of tabs over whatever is behind it, on HOME.
         enum { MG_Games, MG_User, MG_Media, MG_Settings, MG_Count };
-        enum { GA_Home, GA_Resume, GA_Close, GA_MyGames, GA_Launch, GA_Kind, GA_System };
+        enum { GA_Home, GA_Resume, GA_Close, GA_MyGames, GA_Launch, GA_Kind };
         struct MetroGuideRow { std::string label; int act; int arg; };
         void   MetroGuideRows(int tab, std::vector<MetroGuideRow> &out) const;
         void   MetroOpenGuide(bool over_game);

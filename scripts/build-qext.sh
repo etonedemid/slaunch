@@ -7,10 +7,10 @@
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-QEXT_DIR="${QEXT_DIR:-$HOME/qlaunch-ext}"
+QEXT_DIR="${QEXT_DIR:-$HOME/Projects/switch/qlaunch-ext}"
 export DEVKITPRO="${DEVKITPRO:-/opt/devkitpro}"
 # libnx master: the loader uses NACP fields the packaged 4.12.0 does not have.
-LIBNX="${LIBNX:-$HOME/Desktop/Projects/switch/libnx-master-install/opt/devkitpro/libnx}"
+LIBNX="${LIBNX:-$HOME/Projects/switch/libnx-master-install/opt/devkitpro/libnx}"
 NM="$DEVKITPRO/devkitA64/bin/aarch64-none-elf-nm"
 OUT="$ROOT/SdOut-qext"
 SDL="$QEXT_DIR/extern/SDL-dlink"

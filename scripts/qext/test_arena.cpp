@@ -1,4 +1,4 @@
-// g++ -std=c++17 -fsanitize=address,undefined -I ~/qlaunch-ext/loader/src scripts/qext/test_arena.cpp ~/qlaunch-ext/loader/src/arena.cpp -o /tmp/ta && /tmp/ta
+// g++ -std=c++17 -fsanitize=address,undefined -I ~/Projects/switch/qlaunch-ext/loader/src scripts/qext/test_arena.cpp ~/Projects/switch/qlaunch-ext/loader/src/arena.cpp -o /tmp/ta && /tmp/ta
 #include "arena.hpp"
 #include <cassert>
 #include <cstdio>

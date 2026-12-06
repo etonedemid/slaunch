@@ -21,6 +21,16 @@ namespace sl::menu::audio {
     // Sound effects and video sound play on it too.
     MIX_Mixer *Mixer();
 
+    // The audio device the mixer plays through. A game must not start with
+    // the menu still holding one: the console's audio service can abort
+    // (fatal 2162-0002, issue #38). Suspend closes the device, and the audio
+    // renderer session with it; Resume opens it again. Everything loaded stays
+    // loaded, and tracks pick up where they were: nothing is mixed in between.
+    // Both may be called before Music::Init has finished, from any thread.
+    // Resume is false when there is a mixer but its device would not open.
+    void SuspendOutput();
+    bool ResumeOutput();
+
     class Music {
     public:
         bool Init();     // open the mixer, scan tracks, load saved state, resume

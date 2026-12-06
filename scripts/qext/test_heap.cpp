@@ -1,8 +1,8 @@
 // Host run of the qlaunch-ext loader's heap code (lifted from loader/src/main.cpp):
 // boot, grow to 256 MB, a menu's big blocks all freed by its unload, release for
 // the browser (must end at 64 MB or less), grow back for the reload.
-//   awk '/^static constexpr size_t kHeapFloor/{on=1} /^static Result heap_set_floor\(\)/{on=0} on' ~/qlaunch-ext/loader/src/main.cpp > /tmp/heap_slice.inc
-//   g++ -std=gnu++17 -w -fsanitize=address,undefined -I ~/qlaunch-ext/loader/src -I /tmp scripts/qext/test_heap.cpp ~/qlaunch-ext/loader/src/arena.cpp -o /tmp/th && /tmp/th
+//   awk '/^static constexpr size_t kHeapFloor/{on=1} /^static Result heap_set_floor\(\)/{on=0} on' ~/Projects/switch/qlaunch-ext/loader/src/main.cpp > /tmp/heap_slice.inc
+//   g++ -std=gnu++17 -w -fsanitize=address,undefined -I ~/Projects/switch/qlaunch-ext/loader/src -I /tmp scripts/qext/test_heap.cpp ~/Projects/switch/qlaunch-ext/loader/src/arena.cpp -o /tmp/th && /tmp/th
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>

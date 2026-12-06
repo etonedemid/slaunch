@@ -749,6 +749,20 @@ namespace sl::menu::ui {
         struct LogLine { bool head; const char *text; };
         // Newest first. Headers are version tags; the rest are one-line summaries.
         inline const LogLine kChangelog[] = {
+            { true,  "v2.5.3" },
+            { false, "Games no longer crash the console's audio (2162-0002): the menu lets go of the speakers while a game runs, so Discord pop-ups over a game are silent" },
+            { false, "No more freeze after closing a game with a big library: icons are read from the system only when new or updated" },
+            { false, "Homebrew and RetroArch games can be renamed: X > Rename" },
+            { false, "Homebrew and RetroArch games get Choose icon (SteamGridDB) and take pictures from slaunch/icons_custom/homebrew" },
+            { false, "Discord token sign-in: paste the token into slaunch/discord_token.txt from a PC and press Y" },
+            { false, "Metro works by touch: tap a tile to pick it and again to open it, tap a hub name, swipe between hubs; my games too" },
+            { false, "Deck no longer stutters when a game's news appears: Steam's huge news pictures are shrunk once when saved" },
+            { false, "An open folder's name and an active search show at the top of the screen, clear of XMB, Deck and Blades" },
+            { false, "Setup and the welcome screen look the same in every layout: the theme's background and a centred legend" },
+            { false, "Restart, Turn off and Reboot to payload close the running game first instead of hanging the console" },
+            { false, "Metro: the slide between home and search is smooth both ways, and search and settings sit centred" },
+            { false, "Metro: the Guide (HOME) can close the running game, and games open with an animation" },
+            { false, "Metro: the System tile is gone; retail consoles have no system settings to open from it" },
             { true,  "v2.5.2" },
             { false, "3D Miis work out of the box: the Mii body and animations now come with sLaunch" },
             { true,  "v2.5.1" },

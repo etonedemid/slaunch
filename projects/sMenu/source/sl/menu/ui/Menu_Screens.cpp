@@ -167,6 +167,16 @@ namespace sl::menu::ui {
                     break;
                 }
                 default: // Kb_RenameGame
+                    if (m_kb_app == 0) {   // homebrew: empty clears the rename
+                        if (m_kb_text.empty()) m_hb_names.erase(m_kb_key);
+                        else m_hb_names[m_kb_key] = m_kb_text;
+                        SaveNames();
+                        RebuildItems();
+                        SelectByKey(m_kb_key);
+                        SetStatus("Renamed");
+                        m_screen = Screen::Main;
+                        break;
+                    }
                     SetCustomName(m_kb_app, m_kb_text.c_str());
                     RebuildItems();
                     SelectApp(m_kb_app);
@@ -319,10 +329,14 @@ namespace sl::menu::ui {
             if (idx >= 0 && idx < (int)m->m_pick_urls.size()) {
                 const char *dir = m->m_pick_icon ? "sdmc:/slaunch/icons_custom" : "sdmc:/slaunch/covers";
                 mkdir(dir, 0777);
-                char dst[96];
-                snprintf(dst, sizeof(dst), "%s/%016llX.jpg", dir, (unsigned long long)m->m_pick_id);
+                char dst[512];
+                if (!m->m_pick_hb_stem.empty()) {   // homebrew: named after its file, in the drop-in folder
+                    mkdir(kHbCustomDir, 0777);
+                    snprintf(dst, sizeof(dst), "%s%s.png", kHbCustomDir, m->m_pick_hb_stem.c_str());
+                } else
+                    snprintf(dst, sizeof(dst), "%s/%016llX.jpg", dir, (unsigned long long)m->m_pick_id);
                 ok = net::Download(m->m_pick_urls[idx].c_str(), dst, 25);
-                if (ok && m->m_pick_icon) {   // for the Discord presence
+                if (ok && m->m_pick_icon && m->m_pick_hb_stem.empty()) {   // for the Discord presence
                     snprintf(dst, sizeof(dst), "%s/%016llX.url", dir, (unsigned long long)m->m_pick_id);
                     if (FILE *f = fopen(dst, "w")) { fputs(m->m_pick_urls[idx].c_str(), f); fclose(f); }
                 }
@@ -338,7 +352,8 @@ namespace sl::menu::ui {
 
         // Icons: the eShop's own first (no key needed), then SteamGridDB's.
         std::vector<std::string> urls, thumbs;
-        if (m->m_pick_icon && !net::ContentFilter::ShouldFilterGameByName(m->m_pick_name)) {
+        if (m->m_pick_icon && m->m_pick_hb_stem.empty() &&
+            !net::ContentFilter::ShouldFilterGameByName(m->m_pick_name)) {
             m->m_pick_state.store((int)PickState::Searching, std::memory_order_release);
             const std::string e = net::EshopIcon(m->m_pick_name, 256);
             if (!e.empty()) { urls.push_back(e); thumbs.push_back(e); }
@@ -346,7 +361,7 @@ namespace sl::menu::ui {
         }
 
         do {
-            if (m->m_pick_icon && !m->SgdbKeyPresent()) break;
+            if (m->m_pick_icon && !m->SgdbKeyPresent()) break;   // homebrew never gets here keyless
             std::string q;
             for (unsigned char c : m->m_pick_name) {
                 if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') q += (char)c;
@@ -438,9 +453,12 @@ namespace sl::menu::ui {
     void Menu::EnterCoverPicker(bool icon) {
         if (m_pick_running) return;                 // a fetch is already in flight
         const MenuItem &it = m_items[m_cursor];
-        if (it.kind != ItemKind::Game || it.app_id == 0) return;
+        const bool hb = icon && it.kind == ItemKind::Homebrew;   // SteamGridDB only, saved by file name
+        if (!hb && (it.kind != ItemKind::Game || it.app_id == 0)) return;
 
         LeaveCoverPicker();                          // free any previous session
+        m_pick_hb_stem = hb ? HbStem(it) : std::string();
+        m_pick_hb_key  = hb ? ItemKey(it) : std::string();
         m_pick_id     = it.app_id;
         m_pick_icon   = icon;
         m_pick_name   = it.name;
@@ -454,7 +472,7 @@ namespace sl::menu::ui {
         m_pick_done.store(false, std::memory_order_release);
         m_screen = Screen::CoverPicker;
 
-        if (!icon && !SgdbKeyPresent()) {
+        if ((!icon || hb) && !SgdbKeyPresent()) {
             m_pick_state.store((int)PickState::NoKey, std::memory_order_release);
             return;
         }
@@ -521,6 +539,18 @@ namespace sl::menu::ui {
         const PickState st = (PickState)m_pick_state.load(std::memory_order_acquire);
         if (st != PickState::Applied) { SetStatus(T("Could not download that cover")); return; }
 
+        if (!m_pick_hb_stem.empty()) {
+            auto f = m_hb_custom_files.find(m_pick_hb_stem);
+            const std::string now = m_pick_hb_stem + ".png";
+            if (f != m_hb_custom_files.end() && f->second != now)   // an older picture under another extension
+                remove((std::string(kHbCustomDir) + f->second).c_str());
+            m_hb_custom_files[m_pick_hb_stem] = now;
+            DropHbCustom(m_pick_hb_key);
+            SetStatus(T("Icon updated"));
+            m_screen = BackTarget();
+            LeaveCoverPicker();
+            return;
+        }
         if (m_pick_icon) {
             m_custom_icons.insert(m_pick_id);
             m_icons.Drop(m_pick_id);
@@ -1273,7 +1303,7 @@ namespace sl::menu::ui {
             drop(m_metro_bg);
             m_metro_guide = m_metro_guide_game = false;
             m_metro_hdr = false;
-            m_metro_cam = -1.0f;   // snap, not a slide from where it was
+            m_metro_cam = kMetroSnap;   // snap, not a slide from where it was
         }
         // NXE, Blades and Metro in its own colours draw their own backdrop, so
         // the theme's wallpaper (a playing video above all) would sit there

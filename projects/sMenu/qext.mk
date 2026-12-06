@@ -4,7 +4,7 @@
 # differences). libc, libstdc++ and libnx come from the loader, SDL3 and FFmpeg
 # from their own modules; see scripts/build-qext.sh for the whole chain.
 #
-#   make -f qext.mk QEXT_DIR=~/qlaunch-ext
+#   make -f qext.mk QEXT_DIR=~/Projects/switch/qlaunch-ext
 
 QEXT_DIR    ?= $(HOME)/qlaunch-ext
 SDL3_PREFIX ?= $(HOME)/sdl3-switch/stage
@@ -25,7 +25,7 @@ ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIC
 # to one faults (it took the menu down in sol2's first state, on hardware).
 # SDL-dlink's headers first; the satellite libraries' from the stage prefix.
 FLAGS := -idirafter ../../libs/discord -g -O2 -Wall -ffunction-sections -fdata-sections -fvisibility=default $(ARCH) \
-    -D__SWITCH__ -DSL_QEXT=1 -DSL_LIBNX_MASTER -DSL_VERSION=\"2.5.2\" -DSL_HAS_VIDEO=1 -DSL_HAS_NVTEGRA=1 \
+    -D__SWITCH__ -DSL_QEXT=1 -DSL_LIBNX_MASTER -DSL_VERSION=\"2.5.3\" -DSL_HAS_VIDEO=1 -DSL_HAS_NVTEGRA=1 \
     -D_longjmp=longjmp -D_setjmp=setjmp -DLUAI_MAXSTACK=1000000 -DLUA_32BITS -DLUAI_FUNC=extern \
     -I$(SDLDIR)/include -I$(SDL3_PREFIX)/include -I$(FFDIR)/include \
     -I$(LIBNX)/include -I$(PORTLIBS)/include -I$(SDLDIR)/extern/neko3d/include -I$(BUILD) \

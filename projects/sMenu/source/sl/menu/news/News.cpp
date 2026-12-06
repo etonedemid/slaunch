@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <ctime>
 #include <sys/stat.h>
+#include <SDL3/SDL.h>
+#include <SDL3_image/SDL_image.h>
 
 namespace sl::menu::news {
 
@@ -14,6 +16,27 @@ namespace sl::menu::news {
 
         constexpr const char *kDir     = "sdmc:/slaunch/cache/news";
         constexpr const char *kNinPage = "sdmc:/slaunch/cache/news/ncom.html";
+        // Steam posts link their pictures at full size - 3840x3840 PNGs, 4 MB
+        // and 59 MB decoded - for a card 274 px wide. Shrunk once here, on the
+        // worker, so the card's decode on the main thread is a small one.
+        // Written as PNG: a libjpeg error kills the console (no IMG_SaveJPG).
+        void Shrink(const char *path) {
+            struct stat st;
+            if (stat(path, &st) != 0 || st.st_size < 400 * 1024) return;
+            SDL_Surface *src = IMG_Load(path);
+            if (!src) return;
+            constexpr int kMaxW = 640;
+            if (src->w > kMaxW) {
+                const int h = std::max(1, (int)((long long)src->h * kMaxW / src->w));
+                if (SDL_Surface *sm = SDL_ScaleSurface(src, kMaxW, h, SDL_SCALEMODE_LINEAR)) {
+                    const std::string tmp = std::string(path) + ".png";
+                    if (IMG_SavePNG(sm, tmp.c_str())) { remove(path); rename(tmp.c_str(), path); }
+                    else remove(tmp.c_str());
+                    SDL_DestroySurface(sm);
+                }
+            }
+            SDL_DestroySurface(src);
+        }
 
         // How long a cached list stays good. Nintendo posts a handful of stories
         // a day and Steam news moves slower than that, so these are generous:
@@ -511,7 +534,7 @@ namespace sl::menu::news {
                         snprintf(dst, sizeof(dst), "%s/s%016llX_%u.jpg", kDir,
                                  (unsigned long long)m_job_id,
                                  (unsigned)out.size());
-                        if (net::Download(iurl.c_str(), dst, 20)) it.img = dst;
+                        if (net::Download(iurl.c_str(), dst, 20)) { Shrink(dst); it.img = dst; }
                     }
                 }
             }

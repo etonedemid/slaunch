@@ -76,7 +76,6 @@ namespace {
             case Menu::Action::LaunchHomebrewApp:return "LaunchHomebrewApp";
             case Menu::Action::FinishSetup:      return "FinishSetup";
             case Menu::Action::Quit:             return "Quit";
-            case Menu::Action::OpenSystemSettings: return "OpenSystemSettings";
             default:                             return "None";
         }
     }

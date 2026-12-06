@@ -248,10 +248,11 @@ namespace sl::menu::ui {
             }
 
             case MP_Settings: {
-                // Two rows of four, centred in the three-row band.
+                // Two rows of four cells, centred in the three-row band. No
+                // System tile: retail consoles have no settings applet to open
+                // (stock qlaunch has it built in), so Preferences takes its cell.
                 const int y0 = R / 2;
-                add(0, y0, kMtCW, kMtRH, -1, MS_System, ItemKind::Settings, T("System"));
-                kindTile(C,     y0, kMtCW, kMtRH, ItemKind::Theming,     "Preferences");
+                kindTile(0,     y0, C + kMtCW, kMtRH, ItemKind::Theming,     "Preferences");
                 kindTile(2 * C, y0, kMtCW, kMtRH, ItemKind::UserPage,    "Profile");
                 kindTile(3 * C, y0, kMtCW, kMtRH, ItemKind::Wifi,        "Network");
                 kindTile(0,     y0 + R, kMtCW, kMtRH, ItemKind::Controllers, "Controllers");
@@ -445,9 +446,15 @@ namespace sl::menu::ui {
                         m_gfx->FillRect(cx - 2, cy - 2, (int)(r * 0.5f) + 2, 4, wc);
                         break;
                     case MS_Search:   // magnifier
+                    {   // the handle a solid quad: LineAA is for hairlines
                         ring(cx - r * 0.25f, cy - r * 0.25f, r * 0.8f, 4.5f);
-                        m_gfx->LineAA(cx + r * 0.32f, cy + r * 0.32f, cx + r, cy + r, wc, 7.0f);
+                        const float h0 = r * 0.32f, h1 = r, o = 3.5f * 0.7071f;
+                        m_gfx->FillTriangle((int)(cx + h0 + o), (int)(cy + h0 - o), (int)(cx + h1 + o), (int)(cy + h1 - o),
+                                            (int)(cx + h1 - o), (int)(cy + h1 + o), wc);
+                        m_gfx->FillTriangle((int)(cx + h0 + o), (int)(cy + h0 - o), (int)(cx + h1 - o), (int)(cy + h1 + o),
+                                            (int)(cx + h0 - o), (int)(cy + h0 + o), wc);
                         break;
+                    }
                     case MS_Pins: {
                         // A pushpin leaning right: needle, plate, neck, cap,
                         // each a thick stroke across or along its axis.
@@ -471,17 +478,6 @@ namespace sl::menu::ui {
                         bar(-0.3f * d, -0.14f * d, 1.0f * d);       // plate
                         bar(-0.14f * d, 0.42f * d, 0.36f * d);      // neck
                         bar(0.42f * d, 0.72f * d, 0.66f * d);       // cap
-                        break;
-                    }
-                    case MS_System: {   // the console, joy-cons on
-                        const int bw = (int)(s * 0.9f), bh = (int)(s * 0.52f);
-                        const int bx = cx - bw / 2, by = cy - bh / 2, jw = bw / 6;
-                        m_gfx->FillRect(bx, by, jw, bh, wc);
-                        m_gfx->FillRect(bx + bw - jw, by, jw, bh, wc);
-                        m_gfx->FillRect(bx + jw + 2, by, bw - 2 * jw - 4, 3, wc);
-                        m_gfx->FillRect(bx + jw + 2, by + bh - 3, bw - 2 * jw - 4, 3, wc);
-                        m_gfx->FillRect(bx + jw + 2, by, 3, bh, wc);
-                        m_gfx->FillRect(bx + bw - jw - 5, by, 3, bh, wc);
                         break;
                     }
                     case MS_About:    // an i in a ring
@@ -690,8 +686,16 @@ namespace sl::menu::ui {
         }
 
         // ---- the panel strip --------------------------------------------------
-        const float target = (float)(MetroPanelX(m_metro_panel) - kMtGX);
-        if (m_metro_cam < 0.0f) m_metro_cam = target;
+        // A hub narrower than home's grid (search, settings) is centred on
+        // screen; a wider one (apps, many homebrew) starts where home does.
+        float target = (float)(MetroPanelX(m_metro_panel) - kMtGX);
+        if (!tiles.empty()) {
+            int x0 = tiles[0].x, x1 = 0;
+            for (const MetroTile &t : tiles) { x0 = std::min(x0, t.x); x1 = std::max(x1, t.x + t.w); }
+            if (x1 - x0 < kMtSlotW)
+                target = (float)(MetroPanelX(m_metro_panel) + (x0 + x1) / 2 - gfx::Gfx::Width / 2);
+        }
+        if (m_metro_cam <= kMetroSnap) m_metro_cam = target;
         m_metro_cam += (target - m_metro_cam) * 0.22f;
         if (std::abs(target - m_metro_cam) < 0.5f) m_metro_cam = target;
 
@@ -718,7 +722,11 @@ namespace sl::menu::ui {
         }
         if (!tiles.empty() && !m_metro_hdr) {
             focus_t = &tiles[cur];
-            const float grow = 1.0f + 0.05f * zoom * std::min(1.0f, 260.0f / focus_t->w);
+            float grow = 1.0f + 0.05f * zoom * std::min(1.0f, 260.0f / focus_t->w);
+            // Launching it: the tile comes on toward you while the screen fades.
+            const float lt = LaunchAnimT();
+            if (lt > 0.0f && focus_t->item >= 0 && m_items[focus_t->item].app_id == m_launch_id)
+                grow += 0.25f * Ease(lt);
             MetroDrawTile(*focus_t, focus_x, kMtGY, grow, 255, true);
         }
 
@@ -949,7 +957,6 @@ namespace sl::menu::ui {
             case MS_Recent:  MetroOpenLib(2); return Action::None;
             case MS_MyGames: MetroOpenLib(0); return Action::None;
             case MS_Search:  OpenSearch();    return Action::None;
-            case MS_System:  return Action::OpenSystemSettings;
             case MS_About:   m_screen = Screen::About; m_about_scroll = 0; return Action::None;
             case MS_Gamer:   return Action::OpenUserPage;
             case MS_Kind: {
@@ -967,6 +974,63 @@ namespace sl::menu::ui {
             return ActivateSelected(out_app_id);
         }
         return Action::None;
+    }
+
+    // The tile under a finger, found where DrawMainMetro put it. In the open
+    // hub the first tap focuses it and the second opens it, like the cursor;
+    // a tap on a neighbouring hub's peeking edge goes there.
+    void Menu::MetroTap(int x, int y, u64 &out_app_id, Action &out) {
+        out = Action::None;
+        if (m_metro_guide) return;   // the Guide is buttons only
+        // The pivot header: a hub's name takes you straight there.
+        if (y >= kMtTabsY - 12 && y < kMtTabsY + 64) {
+            const char *labels[MP_Count] = { T("search"), T("home"), T("social"), T("games"),
+                                             T("media"), T("apps"), T("settings") };
+            int hx = kMtTabsX - (int)m_metro_hdr_x;
+            for (int i = 0; i < MP_Count; i++) {
+                const int w = MWidth(MF_Light, kMtTabPt, labels[i]);
+                if (x >= hx - kMtTabGap / 2 && x < hx + w + kMtTabGap / 2) {
+                    if (i != m_metro_panel) {
+                        m_sfx.Play(i > m_metro_panel ? audio::Sfx::PageRight : audio::Sfx::PageLeft);
+                        m_metro_panel = i;
+                        m_metro_hdr = false;
+                        m_metro_focus_tick = armGetSystemTick();
+                        MetroSync();
+                    }
+                    return;
+                }
+                hx += w + kMtTabGap;
+            }
+            return;
+        }
+        int px = 0;
+        std::vector<MetroTile> pt;
+        for (int p = 0; p < MP_Count; p++) {
+            MetroBuild(p, pt);
+            int w = 0;
+            for (const MetroTile &t : pt) w = std::max(w, t.x + t.w);
+            const int sx = px - (int)m_metro_cam;
+            for (int i = 0; i < (int)pt.size(); i++) {
+                const MetroTile &t = pt[i];
+                if (x < sx + t.x || x >= sx + t.x + t.w || y < kMtGY + t.y || y >= kMtGY + t.y + t.h)
+                    continue;
+                if (p != m_metro_panel) {   // a peeking hub: go there, on that tile
+                    MetroNav(p > m_metro_panel ? Btn::R : Btn::L, out, out_app_id);
+                    if (m_metro_panel == p) { m_metro_last[p] = i; m_metro_hdr = false; MetroSync(); }
+                    out = Action::None;
+                    return;
+                }
+                int &cur = m_metro_last[p];
+                if (cur == i && !m_metro_hdr) { MetroNav(Btn::A, out, out_app_id); return; }
+                cur = i;
+                m_metro_hdr = false;
+                m_metro_focus_tick = armGetSystemTick();
+                m_sfx.Play(audio::Sfx::Move);
+                MetroSync();
+                return;
+            }
+            px += std::max(w, kMtSlotW) + kMtPanelGap;
+        }
     }
 
     bool Menu::MetroNav(Btn b, Action &out, u64 &out_app_id) {
@@ -1109,8 +1173,11 @@ namespace sl::menu::ui {
                 out.push_back({ T("Friends"), GA_Kind, (int)ItemKind::UserPage });
                 out.push_back({ T("Avatar"), GA_Kind, (int)ItemKind::MiiEdit });
                 out.push_back({ T("Album"), GA_Kind, (int)ItemKind::Album });
-                if (m_suspended)
+                // The tab HOME opens on, so the running game can be closed from it.
+                if (m_suspended) {
                     out.push_back({ std::string(T("Resume")) + " " + running, GA_Resume, 0 });
+                    out.push_back({ std::string(T("Close")) + " " + running, GA_Close, 0 });
+                }
                 break;
             case MG_Media:
                 out.push_back({ T("Album"), GA_Kind, (int)ItemKind::Album });
@@ -1122,7 +1189,6 @@ namespace sl::menu::ui {
                 out.push_back({ T("Files"), GA_Kind, (int)ItemKind::FileManager });
                 break;
             default:
-                out.push_back({ T("System Settings"), GA_System, 0 });
                 out.push_back({ T("Preferences"), GA_Kind, (int)ItemKind::Theming });
                 out.push_back({ T("Network"), GA_Kind, (int)ItemKind::Wifi });
                 out.push_back({ T("Controllers"), GA_Kind, (int)ItemKind::Controllers });
@@ -1267,10 +1333,6 @@ namespace sl::menu::ui {
                 close();
                 m_cursor = r.arg;
                 out = ActivateSelected(out_app_id);
-                return true;
-            case GA_System:
-                close();
-                out = Action::OpenSystemSettings;
                 return true;
             default: {
                 close();
@@ -1456,6 +1518,36 @@ namespace sl::menu::ui {
 
         if (!ScrollBusy()) FetchArtFor(m_items[list[m_metro_lib_cur]]);
         MetroDrawHints({ { 'A', "Launch" }, { 'B', "Back" }, { 'X', "Game Details" } }, kMtHintY);
+    }
+
+    // Touch on my games, from where the finger went down (x0, y0) to where it
+    // left: a sideways swipe pages like the bumpers; a tap on a picker turns
+    // it, a tap on a card picks it and a second tap on the same card opens it.
+    Menu::Action Menu::MetroGamesTap(int x0, int y0, int x, int y, u64 &out_app_id) {
+        const int dx = x - x0, dy = y - y0;
+        if (std::abs(dx) > 80 && std::abs(dx) > std::abs(dy))
+            return OnButtonMetroGames(dx < 0 ? Btn::R : Btn::L, out_app_id);
+        if (std::abs(dx) > 20 || std::abs(dy) > 20) return Action::None;
+        if (y >= 80 && y < 150) {   // show me / sort
+            const int pick = x >= 100 && x < 340 ? 0 : x >= 360 && x < 620 ? 1 : -1;
+            if (pick < 0) return Action::None;
+            m_metro_lib_hdr = pick;
+            OnButtonMetroGames(Btn::A, out_app_id);
+            m_metro_lib_hdr = -1;
+            return Action::None;
+        }
+        if (y < kMtCardY || y >= kMtCardY + kMtCardH) return Action::None;
+        std::vector<int> list;
+        MetroLibList(list);
+        const int rel = x - kMtCardX + (int)m_metro_lib_scroll;
+        if (rel < 0 || rel % kMtCardPitch >= kMtCardW) return Action::None;
+        const int i = rel / kMtCardPitch;
+        if (i >= (int)list.size()) return Action::None;
+        m_metro_lib_hdr = -1;
+        if (i == m_metro_lib_cur) return OnButtonMetroGames(Btn::A, out_app_id);
+        m_metro_lib_cur = i;
+        m_sfx.Play(audio::Sfx::Move);
+        return Action::None;
     }
 
     Menu::Action Menu::OnButtonMetroGames(Btn b, u64 &out_app_id) {

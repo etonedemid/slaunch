@@ -8,11 +8,60 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <mutex>
 
 namespace sl::menu::audio {
 
     static MIX_Mixer *g_mixer = nullptr;
     MIX_Mixer *Mixer() { return g_mixer; }
+
+    // The mixer is made without a device (MIX_CreateMixer) and fed to one of
+    // our own, so the device can be closed and opened again under it.
+    static SDL_AudioSpec    g_spec{};
+    static SDL_AudioStream *g_out = nullptr;   // the open device, or null
+    static bool             g_out_wanted = true;   // false between Suspend and Resume
+    static std::mutex       g_out_mx;              // g_out, g_out_wanted
+
+    namespace {
+        // Device thread: it wants `additional` more bytes; the mixer makes them.
+        void SDLCALL FeedDevice(void *, SDL_AudioStream *stream, int additional, int) {
+            static float buf[2048];
+            const int frame = (int)sizeof(float) * g_spec.channels;   // whole frames only
+            additional = (additional + frame - 1) / frame * frame;
+            while (additional > 0) {
+                const int n = std::min(additional, (int)sizeof(buf));
+                if (MIX_Generate(g_mixer, buf, n) < 0) return;   // < 0: an error, >= 0: n bytes written
+                SDL_PutAudioStreamData(stream, buf, n);
+                additional -= n;
+            }
+        }
+
+        bool OpenOutputLocked() {
+            if (g_out) return true;
+            g_out = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &g_spec, FeedDevice, nullptr);
+            if (!g_out) return false;
+            SDL_ResumeAudioStreamDevice(g_out);   // opened paused
+            return true;
+        }
+
+        void CloseOutputLocked() {
+            // Destroying the stream closes the device it opened; the Switch
+            // backend then ends its audio renderer session (audrenExit).
+            if (g_out) { SDL_DestroyAudioStream(g_out); g_out = nullptr; }
+        }
+    }
+
+    void SuspendOutput() {
+        std::lock_guard<std::mutex> lk(g_out_mx);
+        g_out_wanted = false;
+        CloseOutputLocked();
+    }
+
+    bool ResumeOutput() {
+        std::lock_guard<std::mutex> lk(g_out_mx);
+        g_out_wanted = true;
+        return !g_mixer || OpenOutputLocked();
+    }
 
     namespace {
         constexpr const char *kDir   = "sdmc:/slaunch/music";
@@ -233,13 +282,32 @@ namespace sl::menu::audio {
 
         // gfx.Init only brought up VIDEO|JOYSTICK. Tolerate failure - music
         // is optional and must never take the menu down.
-        if (!MIX_Init()) { m_ok = false; return false; }
-        g_mixer = MIX_CreateMixerDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, nullptr);
-        m_track = g_mixer ? MIX_CreateTrack(g_mixer) : nullptr;
-        if (!m_track) {
-            if (g_mixer) MIX_DestroyMixer(g_mixer);
-            g_mixer = nullptr;
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) { m_ok = false; return false; }
+        if (!MIX_Init()) { SDL_QuitSubSystem(SDL_INIT_AUDIO); m_ok = false; return false; }
+        // Stereo float at the device's own rate, which is what a device mixer
+        // would have picked (video sound needs the two channels).
+        g_spec = SDL_AudioSpec{ SDL_AUDIO_F32, 2, 48000 };
+        SDL_AudioSpec dev{};
+        int dev_frames = 0;
+        if (SDL_GetAudioDeviceFormat(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &dev, &dev_frames) && dev.freq > 0)
+            g_spec.freq = dev.freq;
+        MIX_Mixer *mixer = MIX_CreateMixer(&g_spec);
+        m_track = mixer ? MIX_CreateTrack(mixer) : nullptr;
+        bool out_ok = false;
+        if (m_track) {
+            std::lock_guard<std::mutex> lk(g_out_mx);
+            g_mixer = mixer;
+            // A game launched while this ran has already asked for the device
+            // to stay shut: ResumeOutput opens it when the menu is back.
+            out_ok = !g_out_wanted || OpenOutputLocked();
+            if (!out_ok) g_mixer = nullptr;
+        }
+        if (!out_ok) {
+            if (m_track) MIX_DestroyTrack(m_track);
+            m_track = nullptr;
+            if (mixer) MIX_DestroyMixer(mixer);
             MIX_Quit();
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
             m_ok = false;
             return false;
         }
@@ -279,6 +347,13 @@ namespace sl::menu::audio {
             m_load_running = false;
         }
         SaveState();
+        {
+            // The device thread mixes from g_mixer: shut it first. The next
+            // Init starts with the device wanted, whatever came before.
+            std::lock_guard<std::mutex> lk(g_out_mx);
+            CloseOutputLocked();
+            g_out_wanted = true;
+        }
         if (m_ok) {
             MIX_DestroyTrack(m_track);          // stops it
             m_track = nullptr;
@@ -286,6 +361,7 @@ namespace sl::menu::audio {
             MIX_DestroyMixer(g_mixer);
             g_mixer = nullptr;
             MIX_Quit();
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
             m_ok = false;
         }
     }

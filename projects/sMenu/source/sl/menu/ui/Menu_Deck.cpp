@@ -76,6 +76,12 @@ namespace sl::menu::ui {
         // Biased down slightly rather than centred - these are mostly banner
         // art with the subject sitting low in the frame, and a dead-centre
         // crop was cutting into it while keeping empty sky/background.
+        // Four to eight of these land at once with a new feed, each a JPEG
+        // decode: all in one frame that was a 300 ms stall. One per frame
+        // (about 12 ms apart) and the cards fill in left to right instead.
+        const u64 now = armGetSystemTick();
+        if (now - m_news_art_tick < armGetSystemTickFreq() / 80) return nullptr;   // not cached: asked again next frame
+        m_news_art_tick = now;
         SDL_Texture *tex = m_gfx->LoadImageCropped(path.c_str(),
                                                     kDeckCardW, kDeckCardArtH, 0.62f);
         m_news_art[path] = tex;

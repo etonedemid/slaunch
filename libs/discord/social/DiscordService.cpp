@@ -23,6 +23,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -40,7 +41,18 @@ std::string cleanToken(std::string t) {
     while (!t.empty() && junk(t.back())) t.pop_back();
     size_t i = 0;
     while (i < t.size() && junk(t[i])) i++;
-    return t.substr(i);
+    t = t.substr(i);
+    // Copied with the request header around it: "authorization: <token>" or "Bearer <token>".
+    for (const char* p : {"authorization:", "bearer "}) {
+        const size_t n = strlen(p);
+        if (t.size() > n && strncasecmp(t.c_str(), p, n) == 0) {
+            t = t.substr(n);
+            i = 0;
+            while (i < t.size() && junk(t[i])) i++;
+            t = t.substr(i);
+        }
+    }
+    return t;
 }
 
 std::string readAll(const char* path) {

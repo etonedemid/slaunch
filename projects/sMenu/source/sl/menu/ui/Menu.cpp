@@ -74,6 +74,19 @@ namespace sl::menu::ui {
             return std::string(p);
         });
         m_hb_icons.Init(gfx, hb::IconDir);
+        if (DIR *d = opendir(kHbCustomDir)) {
+            while (dirent *e = readdir(d)) {
+                std::string n = e->d_name;
+                const size_t dot = n.find_last_of('.');
+                if (dot == std::string::npos || dot == 0) continue;
+                std::string ext = n.substr(dot), stem = n.substr(0, dot);
+                for (char &c : ext) c = (char)tolower((unsigned char)c);
+                for (char &c : stem) c = (char)tolower((unsigned char)c);
+                if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp")
+                    m_hb_custom_files[stem] = n;
+            }
+            closedir(d);
+        }
         // Shortcut art is RetroArch's thumbnail folder, not anything sLaunch
         // extracted, so those keys resolve to a path of their own. Any other
         // key returns empty and falls back to the cache directory.
@@ -369,6 +382,9 @@ namespace sl::menu::ui {
         for (auto &kv : m_covers)
             if (kv.second) m_gfx->FreeImage(kv.second);
         m_covers.clear();
+        for (auto &kv : m_hb_custom)
+            if (kv.second) m_gfx->FreeImage(kv.second);
+        m_hb_custom.clear();
         for (auto &kv : m_game_wraps)
             if (kv.second) m_gfx->FreeImage(kv.second);
         m_game_wraps.clear();
@@ -390,6 +406,11 @@ namespace sl::menu::ui {
     void Menu::RebuildItems() {
         m_items.clear();
 
+        // A homebrew's own name from X > Rename, set as it is built so sorting sees it.
+        auto hb_name = [&](MenuItem &it) {
+            auto n = m_hb_names.find(ItemKey(it));
+            if (n != m_hb_names.end()) it.name = n->second;
+        };
         // Split games into favourites and the rest, each ordered by sort mode.
         std::vector<MenuItem> favs, rest;
         for (auto &a : m_apps) {
@@ -456,6 +477,7 @@ namespace sl::menu::ui {
             it.name        = p.name;
             it.hb_icon     = p.icon_key;
             it.is_favourite = IsHbFavourite(p.path);
+            hb_name(it);
             (it.is_favourite ? favs : hb_pinned).push_back(std::move(it));
         }
 
@@ -519,6 +541,7 @@ namespace sl::menu::ui {
                 it.name         = h.name;
                 it.hb_icon      = h.icon_key;
                 it.is_favourite = IsHbFavourite(h.path);
+                hb_name(it);
                 m_items.push_back(std::move(it));
             }
         }
@@ -540,6 +563,7 @@ namespace sl::menu::ui {
                 it.name     = sc.name;
                 it.category = sc.category;
                 it.hb_icon  = sc.icon_key;
+                hb_name(it);
                 m_items.push_back(std::move(it));
             }
         }
@@ -806,9 +830,44 @@ namespace sl::menu::ui {
         for (const auto &k : m_hidden) fprintf(fp, "%s\n", k.c_str());
         fclose(fp);
     }
+    void Menu::DropHbCustom(const std::string &key) {
+        auto t = m_hb_custom.find(key);
+        if (t == m_hb_custom.end()) return;
+        if (t->second) m_gfx->FreeImage(t->second);
+        m_hb_custom.erase(t);
+        for (auto &kv : m_folder_art) kv.second.have = 0;   // folder faces too
+    }
+    std::string Menu::HbStem(const MenuItem &it) const {
+        std::string src = it.hb_argv.empty() ? it.hb_path : it.hb_argv;
+        while (!src.empty() && (src.back() == '"' || src.back() == ' ')) src.pop_back();
+        const size_t slash = src.find_last_of('/');
+        std::string stem = slash == std::string::npos ? src : src.substr(slash + 1);
+        const size_t dot = stem.find_last_of('.');
+        if (dot != std::string::npos && dot > 0) stem.resize(dot);
+        for (char &c : stem) c = (char)tolower((unsigned char)c);
+        return stem;
+    }
+    // A homebrew's own picture from kHbCustomDir, matched by the file name of
+    // the ROM (shortcuts) or the .nro. Loaded once on first sight.
+    // ponytail: decoded on the main thread; a huge grid costs one frame once.
+    SDL_Texture *Menu::HbCustomIcon(const MenuItem &it) {
+        if (m_hb_custom_files.empty()) return nullptr;
+        const std::string key = ItemKey(it);
+        auto f = m_hb_custom.find(key);
+        if (f != m_hb_custom.end()) return f->second;
+        SDL_Texture *tex = nullptr;
+        auto file = m_hb_custom_files.find(HbStem(it));
+        if (file != m_hb_custom_files.end())
+            tex = m_gfx->LoadImage((std::string(kHbCustomDir) + file->second).c_str());
+        m_hb_custom[key] = tex;
+        return tex;
+    }
     SDL_Texture *Menu::ItemArt(const MenuItem &it) {
         if (it.kind == ItemKind::Game)     return m_icons.Get(it.app_id);
-        if (it.kind == ItemKind::Homebrew) return m_hb_icons.Get(it.hb_icon);
+        if (it.kind == ItemKind::Homebrew) {
+            if (SDL_Texture *c = HbCustomIcon(it)) return c;
+            return m_hb_icons.Get(it.hb_icon);
+        }
         if (it.kind != ItemKind::Collection) return nullptr;
         auto f = m_folder_art.find(it.name);
         if (f == m_folder_art.end()) return nullptr;
@@ -1163,9 +1222,8 @@ namespace sl::menu::ui {
     void Menu::LoadNames() {
         m_names.clear();
         FILE *fp = fopen(GetUserConfigPath("names.txt").c_str(), "r");
-        if (!fp) return;
         char line[160];
-        while (fgets(line, sizeof(line), fp)) {
+        while (fp && fgets(line, sizeof(line), fp)) {
             line[strcspn(line, "\r\n")] = '\0';
             char *eq = strchr(line, '=');
             if (!eq) continue;
@@ -1173,7 +1231,18 @@ namespace sl::menu::ui {
             u64 id = strtoull(line, nullptr, 16);
             if (id && eq[1]) m_names.emplace_back(id, std::string(eq + 1));
         }
-        fclose(fp);
+        if (fp) fclose(fp);
+        // Homebrew has no title id, so its renames go by ItemKey: "key<TAB>name".
+        m_hb_names.clear();
+        if (FILE *hp = fopen(GetUserConfigPath("hb_names.txt").c_str(), "r")) {
+            char hl[1024];
+            while (fgets(hl, sizeof(hl), hp)) {
+                hl[strcspn(hl, "\r\n")] = '\0';
+                char *tab = strchr(hl, '\t');
+                if (tab && tab[1]) { *tab = '\0'; m_hb_names[hl] = tab + 1; }
+            }
+            fclose(hp);
+        }
     }
     void Menu::SaveNames() {
         EnsureUserConfigDir();
@@ -1183,6 +1252,10 @@ namespace sl::menu::ui {
         for (auto &n : m_names)
             fprintf(fp, "%016llX=%s\n", (unsigned long long)n.first, n.second.c_str());
         fclose(fp);
+        if (FILE *hp = fopen(GetUserConfigPath("hb_names.txt").c_str(), "w")) {
+            for (auto &n : m_hb_names) fprintf(hp, "%s\t%s\n", n.first.c_str(), n.second.c_str());
+            fclose(hp);
+        }
     }
     const std::string *Menu::CustomName(u64 app_id) const {
         for (auto &n : m_names)
@@ -1207,9 +1280,10 @@ namespace sl::menu::ui {
     void Menu::RenameSelected() {
         if (m_items.empty()) return;
         const MenuItem &it = m_items[m_cursor];
-        if (it.kind != ItemKind::Game) return;
+        if (it.kind != ItemKind::Game && it.kind != ItemKind::Homebrew) return;
         m_kb_purpose = sl::smi::Kb_RenameGame;
-        m_kb_app = it.app_id;
+        m_kb_app = it.kind == ItemKind::Game ? it.app_id : 0;   // 0: homebrew, by m_kb_key
+        m_kb_key = ItemKey(it);
         m_kb_text = it.name;
         m_kb_row = 0;
         m_kb_col = 0;
@@ -1432,7 +1506,7 @@ namespace sl::menu::ui {
                 return Action::None;
             case ItemKind::Game:
                 if (m_suspended != 0 && it.app_id == m_suspended) {
-                    if (m_ui_mode == UiMode::Flow) {
+                    if (m_ui_mode == UiMode::Flow || m_ui_mode == UiMode::Metro) {
                         StartLaunchAnim(Action::ResumeApp, it.app_id);
                         return Action::None;
                     }
@@ -1446,7 +1520,7 @@ namespace sl::menu::ui {
                     m_dialog = Dialog::ConfirmCloseForLaunch;
                     return Action::None;
                 }
-                if (m_ui_mode == UiMode::Flow) {
+                if (m_ui_mode == UiMode::Flow || m_ui_mode == UiMode::Metro) {
                     StartLaunchAnim(Action::LaunchApp, it.app_id);
                     return Action::None;
                 }
@@ -1912,6 +1986,10 @@ namespace sl::menu::ui {
             m_options.push_back({ IsHbFavourite(it.hb_path) ? T("Remove from Favourites")
                                                             : T("Add to Favourites"), OptFav });
             m_options.push_back({ T("Remove from menu"), OptUnpinHb });
+            m_options.push_back({ T("Rename"), OptRename });
+            m_options.push_back({ T("Choose icon"), OptPickIcon });
+            if (m_hb_custom_files.count(HbStem(it)))
+                m_options.push_back({ T("Restore icon"), OptResetIcon });
         }
         if (game) m_options.push_back({ T("Customize"), OptCustomMenu });
         if (game || it.kind == ItemKind::Homebrew) {
@@ -2031,6 +2109,16 @@ namespace sl::menu::ui {
                 return Action::None;
             case OptResetIcon: {
                 m_options_open = false;
+                if (sel.kind == ItemKind::Homebrew) {
+                    auto f = m_hb_custom_files.find(HbStem(sel));
+                    if (f != m_hb_custom_files.end()) {
+                        remove((std::string(kHbCustomDir) + f->second).c_str());
+                        m_hb_custom_files.erase(f);
+                    }
+                    DropHbCustom(sel_key);
+                    SetStatus(T("Icon restored"));
+                    return Action::None;
+                }
                 const u64 id = m_items[m_cursor].app_id;
                 char p[64];
                 snprintf(p, sizeof(p), "sdmc:/slaunch/icons_custom/%016llX.jpg", (unsigned long long)id);
@@ -2682,11 +2770,13 @@ namespace sl::menu::ui {
         // Metro in its own colours has its own backdrop on every screen.
         if (m_ui_mode == UiMode::Metro) {
             MetroPalette();
-            if (!m_metro_themed) {
+            // Setup and the welcome keep the theme's colours (MetroUi), so they
+            // keep its background too: theme text on Metro's grey did not read.
+            if (MetroUi()) {
                 MetroDrawBackdrop();
                 // Off the dashboard itself the lit floor dims to charcoal, as its
                 // settings pages were, so whatever a screen sets on it reads.
-                if (MetroUi() && m_screen != Screen::Main && m_screen != Screen::MetroGames)
+                if (m_screen != Screen::Main && m_screen != Screen::MetroGames)
                     m_gfx->FillRect(0, 0, gfx::Gfx::Width, gfx::Gfx::Height, SDL_Color{ 18, 19, 22, 150 });
                 return;
             }
@@ -2878,7 +2968,10 @@ namespace sl::menu::ui {
     // to know its total width without laying it out once first.
     void Menu::DrawHint(std::initializer_list<HintSeg> segs) {
         if (!m_show_hints) return;
-        if (m_ui_mode == UiMode::Metro || XboxOld()) { MetroHintSegs(segs); return; }
+        // Setup and the welcome wear the theme in every layout, so they get its
+        // centred legend too, not one placed for a dashboard that is not up.
+        const bool own = m_screen == Screen::Oobe || m_screen == Screen::Welcome;
+        if (!own && (m_ui_mode == UiMode::Metro || XboxOld())) { MetroHintSegs(segs); return; }
         const Theme &t = m_theme.Current();
         constexpr int kIcon = 22, kIconGap = 2, kLabelGap = 7, kSegGap = 26;
         const FontSize fs = FontSize::Small;
@@ -2934,7 +3027,7 @@ namespace sl::menu::ui {
     void Menu::BackTapBox(int &x, int &y) const {
         x = kBackTapX; y = kBackTapY;
         // Metro: the far end of its hint row (y 652), clear of the hints themselves.
-        if (m_ui_mode == UiMode::Metro) { x = gfx::Gfx::Width - 224; y = 652 + 13 - kBackTapH / 2; }
+        if (m_ui_mode == UiMode::Metro && m_screen != Screen::Oobe && m_screen != Screen::Welcome) { x = gfx::Gfx::Width - 224; y = 652 + 13 - kBackTapH / 2; }
         // Blades keeps it at the far end of its legend band: the bottom-left
         // corner there belongs to the stack of blades.
         if (BladesUi()) {
@@ -3466,7 +3559,6 @@ namespace sl::menu::ui {
         // Under the options overlay and any dialog on purpose - both already
         // have their own way out, and neither is what B does while they're up.
         if (m_screen != Screen::Main && m_screen != Screen::Oobe &&
-            m_screen != Screen::MetroGames &&   // Metro is buttons only
             !m_options_open && m_dialog == Dialog::None)
             DrawBackTap();
         DrawUsbStatus();   // over the screen, under the options overlay and dialogs
@@ -3723,15 +3815,17 @@ namespace sl::menu::ui {
         const Theme &t = m_theme.Current();
         DrawStatusToast();
         // An active filter hides most of the library; say so on every layout
-        // (XMB already puts it in its header).
-        if (m_screen == Screen::Main && !m_search.empty() && m_ui_mode != UiMode::XMB) {
-            const std::string s = std::string(T("Search")) + ": \"" + m_search + "\"    "
-                                + T("B: Clear search");
-            m_gfx->TextCentered(FontSize::Small, gfx::Gfx::Width / 2, kHintY - 76, t.accent, s.c_str());
-        } else if (m_screen == Screen::Main && !m_coll_open.empty()) {
-            const std::string s = m_coll_open + "    " + T("B: Back");
-            m_gfx->TextCentered(FontSize::Small, gfx::Gfx::Width / 2, kHintY - 76, t.accent, s.c_str());
-        }
+        // (XMB already puts it in its header). Top centre, between the clock
+        // and the name: every layout's main screen leaves that free, while
+        // above the hints it ran into XMB's list, Deck's news and Blades' band.
+        std::string s;
+        if (m_screen == Screen::Main && !m_search.empty() && m_ui_mode != UiMode::XMB)
+            s = std::string(T("Search")) + ": \"" + m_search + "\"    " + T("B: Clear search");
+        else if (m_screen == Screen::Main && !m_coll_open.empty())
+            s = m_coll_open + "    " + T("B: Back");
+        if (!s.empty())
+            m_gfx->TextCentered(FontSize::Small, gfx::Gfx::Width / 2, 16, t.accent,
+                                Ellipsize(s, 560, FontSize::Small).c_str());
         DrawHint(segs);
     }
     // One square app/entry tile: the cached icon when present, otherwise a
