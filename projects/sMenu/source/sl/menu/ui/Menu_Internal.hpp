@@ -56,7 +56,7 @@ namespace sl::menu::ui {
     // Any .wav/.mp3 here can be picked as the Discord notification sound.
     inline constexpr const char *kNotifySoundDir = "sdmc:/slaunch/sounds/notifications";
 
-    // ---- submenu row ids ---------------------------------------------------
+    // submenu row ids
     // Declared up here rather than beside each screen's handler because the
     // touch code near the top of the file has to know how many rows a screen
     // has; a stale hand-counted number there silently makes the last row
@@ -69,7 +69,7 @@ namespace sl::menu::ui {
            TH_Widgets, TH_Entries,
            TH_Sleep, TH_SleepTv, TH_AskUser, TH_AutoUser, TH_Lock, TH_Passcode,
            TH_Welcome, TH_Updates, TH_Online, TH_Players, TH_DiscordAlerts, TH_DiscordGame, TH_DiscordSound, TH_DiscordRpc, TH_Usb,
-           TH_About, TH_Back, TH_Count };
+           TH_Import, TH_About, TH_Back, TH_Count };
 
     enum { EF_Background = 0, EF_Wallpaper, EF_WallpaperDim, EF_WallpaperBlur,
            EF_WallpaperBlurRadius, EF_WallpaperSnow,
@@ -466,7 +466,7 @@ namespace sl::menu::ui {
     inline constexpr int kPaletteCount = (int)(sizeof(kPalette) / sizeof(kPalette[0]));
 
     // =========================================================================
-    // ---- start-up profiling -------------------------------------------------
+    // start-up profiling
     //
     // main.cpp already stamps the coarse milestones into boot.log; these are the
     // phases inside them, which is where the remaining time to first frame
@@ -543,14 +543,14 @@ namespace sl::menu::ui {
     // the same translation unit as the code that calls them.
     // =========================================================================
 
-    // ---- once-per-boot welcome bookkeeping ---------------------------------
+    // once-per-boot welcome bookkeeping
         inline constexpr const char *kWelcomedPath = "sdmc:/slaunch/cache/welcomed.txt";
         inline long long BootId() {   // approximate console boot time, in epoch seconds
             const u64 up = armGetSystemTick() / armGetSystemTickFreq();
             return (long long)time(nullptr) - (long long)up;
         }
 
-    // ---- On-screen keyboard (rename) ---------------------------------------
+    // On-screen keyboard (rename)
         // 4 character rows + a special bottom row (Shift/Space/Back/Clear/Done).
         inline const char *kKbRows[4] = {
             "1234567890",
@@ -567,7 +567,7 @@ namespace sl::menu::ui {
             return kKbSpecialCols; // special row
         }
 
-    // ---- X "Options" overlay ------------------------------------------------
+    // X "Options" overlay
     enum { OptFav = 0, OptRename, OptMove, OptUnpinHb, OptSetDonor,
                        OptSort, OptCloseGame, OptPickCover, OptPickIcon, OptResetIcon, OptDismiss,
                        OptTileSize, OptTileColor, OptTileReset, OptTileName, OptTileNamesAll,
@@ -590,12 +590,12 @@ namespace sl::menu::ui {
         return !CustomArt(id, "shot2").empty();
     }
 
-    // ---- anonymous online count (opt-out) ----------------------------------
+    // anonymous online count (opt-out)
     inline constexpr const char *kPingUrl    = "https://hellmachine.tail10512b.ts.net/ping";
     inline constexpr const char *kInstallId  = "sdmc:/slaunch/config/install_id";
     inline constexpr u64         kPingEveryS = 300;
 
-    // ---- online update check (opt-out) -------------------------------------
+    // online update check (opt-out)
         // Pluck a "key":"value" string field out of the GitHub release JSON.
         // Pull a string value out of a JSON body, honouring backslash escapes.
         //
@@ -664,7 +664,7 @@ namespace sl::menu::ui {
             return 0;
         }
 
-    // ---- Welcome (after setup / once per boot) -----------------------------
+    // Welcome (after setup / once per boot)
         inline constexpr u64 kWelcomeMs   = 4600;   // ~the opening jingle's length
         inline constexpr u64 kWelcomeFade = 520;    // in at the start, out at the end
 
@@ -678,7 +678,7 @@ namespace sl::menu::ui {
         };
         inline constexpr int kWelcomeMsgN = (int)(sizeof(kWelcomeMsgs) / sizeof(kWelcomeMsgs[0]));
 
-    // ---- launch animation ---------------------------------------------------
+    // launch animation
     //
     // Dispatching a launch exits the applet, so an animation cannot simply be
     // played "on the way out" - there are no frames after the action is
@@ -704,7 +704,7 @@ namespace sl::menu::ui {
             return kLaunchDip + (kLaunchPeak - kLaunchDip) * e;
         }
 
-    // ---- cover picker -------------------------------------------------------
+    // cover picker
     //
     // The automatic fetch takes the top-ranked grid for whatever the name search
     // matched, which is right often enough to be worth doing and wrong often
@@ -728,7 +728,7 @@ namespace sl::menu::ui {
             return (gfx::Gfx::Width - total) / 2 + col * (kPickCellW + kPickGapX);
         }
 
-    // ---- Power screen -------------------------------------------------------
+    // Power screen
     // The daemon is the one that can actually sleep/reboot/shut the console down,
     // so every row here ends up as an SMI command; the menu only picks which one
     // and asks for confirmation first.
@@ -738,14 +738,14 @@ namespace sl::menu::ui {
         inline const char *kPayloadDirs[] = { "sdmc:/payloads", "sdmc:/bootloader/payloads" };
         inline constexpr const char *kDefaultPayload = "sdmc:/atmosphere/reboot_payload.bin";
 
-    // ---- Play statistics ----------------------------------------------------
+    // Play statistics
     // Last run's numbers, kept next to the app-list cache. Without them a
     // play-ordered menu would come up title-ordered and visibly reshuffle a few
     // frames later, when the pdm worker lands.
     inline constexpr const char *kPlayCachePath = "sdmc:/slaunch/cache/playstats.txt";
 
 
-    // ---- About + changelog -------------------------------------------------
+    // About + changelog
         struct LogLine { bool head; const char *text; };
         // Newest first. Headers are version tags; the rest are one-line summaries.
         inline const LogLine kChangelog[] = {
@@ -1346,7 +1346,7 @@ void main() {
             }
         }
 
-        // ---- other background styles ----------------------------------------
+        // other background styles
         // All three are the same deal as the ribbon: theme colours, no assets,
         // filled rects only, animated off the system tick. Anything needing a
         // per-pixel pass (plasma, real noise) is out - this runs every frame
@@ -1746,7 +1746,7 @@ void main() {
                 return;
             }
 
-            // ---- sun: bands that thin out toward the bottom -----------------
+            // sun: bands that thin out toward the bottom
             if (sun > 1) {
                 const float r   = (float)sun * 16.0f;
                 const float cy  = horizon - r * 0.30f;
@@ -1782,7 +1782,7 @@ void main() {
                 }
             }
 
-            // ---- the floor, as a displaced wireframe -------------------------
+            // the floor, as a displaced wireframe
             // Hills are the mesh, not a cardboard cut-out behind it: every
             // vertex is lifted by a height field, so the rows bend over the
             // rises and the verticals climb them. A silhouette pasted on the
@@ -2144,7 +2144,7 @@ void main() {
 }
 )";
 
-    // ---- per-entry tile config ----------------------------------------------
+    // per-entry tile config
     //
     // One line per customised entry:  <ItemKey>=<w>x<h>,<rrggbb|->
     // Entries the user has not touched are simply absent, so the file stays
@@ -2152,7 +2152,7 @@ void main() {
     inline constexpr const char *kTileCfgFile = "tiles.txt";   // in the account config folder
 
 
-    // ---- Flow: 3D coverflow -------------------------------------------------
+    // Flow: 3D coverflow
     //
     // A fixed camera looking along +z at a row of quads rotated about y. The
     // centre item faces the camera and sits nearest; everything either side
@@ -2373,7 +2373,7 @@ void main() {
         inline constexpr float kWrapFront0 = 0.518f;
         inline constexpr float kWrapFront1 = 1.0f;
 
-    // ---- decoded-cover cache -------------------------------------------------
+    // decoded-cover cache
     //
     // SteamGridDB serves its grids as PNG, and they are saved here with a .jpg
     // name because SDL sniffs the real format. That matters more than it looks:

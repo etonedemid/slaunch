@@ -65,7 +65,7 @@ namespace sl::menu::ui {
         }
     }
 
-    // ---- type ---------------------------------------------------------------
+    // type
     void Menu::MText(int face, int pt, int x, int y, SDL_Color c, const char *s) {
         // Blades and NXE take the skin's font, when it has one.
         const char *path = (XboxOld() && !m_xb_font.empty()) ? m_xb_font.c_str() : kMtFace[face];
@@ -95,7 +95,7 @@ namespace sl::menu::ui {
         return s.substr(0, lo) + "...";
     }
 
-    // ---- what goes on the panels ---------------------------------------------
+    // what goes on the panels
     void Menu::MetroRecent(std::vector<int> &out) const {
         out.clear();
         for (int i = 0; i < (int)m_items.size(); i++)
@@ -278,7 +278,7 @@ namespace sl::menu::ui {
         return x;
     }
 
-    // ---- drawing ------------------------------------------------------------
+    // drawing
     // The 2012 backdrop: charcoal at the top lightening to a pale band about
     // where the tiles stand, as if on a lit floor, then dimming again. One
     // texture a pixel wide, stretched - a gradient the GPU filters for free.
@@ -661,7 +661,7 @@ namespace sl::menu::ui {
             m_metro_spot_tick = armGetSystemTick();
         }
 
-        // ---- pivot header ---------------------------------------------------
+        // pivot header
         {
             int xs[MP_Count], ws[MP_Count], x = 0;
             const char *labels[MP_Count] = { T("search"), T("home"), T("social"), T("games"),
@@ -685,7 +685,7 @@ namespace sl::menu::ui {
             }
         }
 
-        // ---- the panel strip --------------------------------------------------
+        // the panel strip
         // A hub narrower than home's grid (search, settings) is centred on
         // screen; a wider one (apps, many homebrew) starts where home does.
         float target = (float)(MetroPanelX(m_metro_panel) - kMtGX);
@@ -742,7 +742,7 @@ namespace sl::menu::ui {
         else      MetroDrawHints({ { 'A', "Select" }, { 'Y', "Search" } }, kMtHintY);
     }
 
-    // ---- the other screens, in Metro's look -----------------------------------
+    // the other screens, in Metro's look
     // Title top left in the pivot's light lowercase, small enough to stay
     // clear of what each screen puts under it; the account block top right.
     void Menu::DrawMetroHeader(const char *title) {
@@ -930,7 +930,7 @@ namespace sl::menu::ui {
             flush();
             if (!line.empty()) lines.push_back(line);
         }
-        const int nopts = m_dialog == Dialog::CrashReport ? 1 : 2;
+        const int nopts = DialogIsNotice() ? 1 : 2;
         constexpr int RH = 48;
         const int bh = 80 + (int)lines.size() * 28 + 16 + nopts * RH + 22;
         const int by = (gfx::Gfx::Height - bh) / 2;
@@ -950,7 +950,7 @@ namespace sl::menu::ui {
         }
     }
 
-    // ---- input --------------------------------------------------------------
+    // input
     Menu::Action Menu::MetroActivate(const MetroTile &t, u64 &out_app_id) {
         switch (t.special) {
             case MS_Pins:    MetroOpenLib(1); return Action::None;
@@ -1141,7 +1141,7 @@ namespace sl::menu::ui {
         return false;   // Y searches, + is power: the shared handling
     }
 
-    // ---- the Guide ------------------------------------------------------------
+    // the Guide
     void Menu::MetroGuideRows(int tab, std::vector<MetroGuideRow> &out) const {
         out.clear();
         std::string running;
@@ -1346,7 +1346,7 @@ namespace sl::menu::ui {
         }
     }
 
-    // ---- my games -----------------------------------------------------------
+    // my games
     void Menu::MetroLibList(std::vector<int> &out) const {
         out.clear();
         for (int i = 0; i < (int)m_items.size(); i++) {
@@ -1410,7 +1410,7 @@ namespace sl::menu::ui {
         for (int i = 0; i < 12; i++)
             if (!m_metro_themed) m_gfx->FillRect(0, i * 60, gfx::Gfx::Width, 60, SDL_Color{ 10, 18, 34, (Uint8)(i * 9) });
 
-        // ---- header ---------------------------------------------------------
+        // header
         const struct { int x; const char *label, *value; } picks[2] = {
             { 100, T("show me"), T(kShow[m_metro_lib_filter]) },
             { 360, T("sort"),    T(kSort[m_metro_lib_sort]) },
@@ -1444,7 +1444,7 @@ namespace sl::menu::ui {
             return;
         }
 
-        // ---- cards ------------------------------------------------------------
+        // cards
         {
             const int sel_x = kMtCardX + m_metro_lib_cur * kMtCardPitch;
             float want = m_metro_lib_scroll;

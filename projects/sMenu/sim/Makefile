@@ -40,6 +40,7 @@ MENU_SRCS := \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Boom.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Files.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Screens.cpp \
+	$(MENU_DIR)/source/sl/menu/ui/Menu_Import.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Theme.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Locale.cpp \
 	$(MENU_DIR)/source/sl/menu/gfx/Gfx.cpp \
@@ -56,6 +57,7 @@ MENU_SRCS := \
 	$(MENU_DIR)/source/sl/menu/play/PlayStats.cpp \
 	$(MENU_DIR)/source/sl/menu/widgets/Widgets.cpp \
 	$(MENU_DIR)/source/sl/menu/cfg/UserCfg.cpp \
+	$(MENU_DIR)/source/sl/menu/cfg/Import.cpp \
 	$(MENU_DIR)/source/sl/menu/dbg/Debug.cpp \
 	$(MENU_DIR)/source/sl/menu/mii/MiiModel.cpp \
 	$(MENU_DIR)/source/sl/menu/mii/MiiBody.cpp \

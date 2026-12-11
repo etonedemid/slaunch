@@ -717,7 +717,7 @@ namespace sl::menu::ui {
         if (st == PickState::Applying) DrawHint("Downloading...");
         else                           DrawHint({ {{"dpad"}, "Choose"}, {{"a"}, "Use this"}, {{"b"}, "Cancel"} });
     }
-    // ---- Network screen -----------------------------------------------------
+    // Network screen
     // The status the console already knows, plus the one setting that can be
     // changed without leaving the menu. Full configuration - scanning for a
     // network, entering a passphrase - stays with the system NetConnect applet,
@@ -840,7 +840,7 @@ namespace sl::menu::ui {
         if (a) RefreshNetwork(true);
         return Action::None;
     }
-    // ---- Bluetooth ------------------------------------------------------------
+    // Bluetooth
     // Rows: the radio, the search toggle, then paired audio devices, then what a
     // search has found. btm:sys answers over IPC, so it is polled about once a
     // second (and at once after an action), not every frame.
@@ -1108,7 +1108,7 @@ namespace sl::menu::ui {
         DrawCarousel(m_payload_names, values, m_payload_cursor, m_sub_scroll);
         DrawHint({ {{"up","down"}, "Select"}, {{"a"}, "Reboot into it"}, {{"b"}, "Back"} });
     }
-    // ---- Random game roll ---------------------------------------------------
+    // Random game roll
     void Menu::DrawRollFrame(const std::vector<const MenuItem *> &pool, int idx, bool settled) {
         const Theme &t = m_theme.Current();
         const int cx = gfx::Gfx::Width / 2;
@@ -1627,6 +1627,10 @@ namespace sl::menu::ui {
 
                 case TH_Welcome:     toggleWelcome(); break;
                 case TH_Updates:     toggleUpdates(); break;
+                case TH_Import:
+                    if (FindImport()) AskImport();
+                    else SetStatus("Nothing to bring over");
+                    break;
                 case TH_About:       m_screen = Screen::About;        m_about_scroll = 0; break;
                 case TH_Back:        m_screen = Screen::Main; break;
                 default: break; // UI mode / text pos / list icons: left/right already handles them
@@ -1635,7 +1639,7 @@ namespace sl::menu::ui {
         if (b == Btn::B) m_screen = Screen::Main;
         return Action::None;
     }
-    // ---- Widgets submenu: list detected Lua widgets ------------------------
+    // Widgets submenu: list detected Lua widgets
     Menu::Action Menu::OnButtonWidgets(Btn b) {
         const int n = m_widgets.Count();
         if (b == Btn::B) { m_screen = Screen::Theming; m_sub_scroll = TH_Widgets; return Action::None; }
@@ -1653,7 +1657,7 @@ namespace sl::menu::ui {
         }
         return Action::None;
     }
-    // ---- Widget options: edit one widget's exposed variables ---------------
+    // Widget options: edit one widget's exposed variables
     Menu::Action Menu::OnButtonWidgetOptions(Btn b) {
         widgets::IWidget *w = m_widgets.At(m_widget_sel);
         const int n = w ? w->OptionCount() : 0;
@@ -1751,7 +1755,7 @@ namespace sl::menu::ui {
             closedir(d);
         }
     }
-    // ---- Icon packs --------------------------------------------------------
+    // Icon packs
     // Discover user icon packs: each subdirectory of sdmc:/slaunch/icon_packs/
     // is treated as a pack. The pack name is the directory name.
     void Menu::ScanIconPacks() {
@@ -2030,7 +2034,7 @@ namespace sl::menu::ui {
         }
         return Action::None;
     }
-    // ---- Fonts screen -------------------------------------------------------
+    // Fonts screen
     Menu::Action Menu::OnButtonFonts(Btn b) {
         int n = (int)m_font_names.size();
         if (n == 0) { if (b == Btn::B) m_screen = Screen::Theming; return Action::None; }
@@ -2052,7 +2056,7 @@ namespace sl::menu::ui {
         }
         return Action::None;
     }
-    // ---- Font management ----------------------------------------------------
+    // Font management
     void Menu::ScanFonts() {
         m_font_names.clear();
         m_font_paths.clear();
@@ -2129,11 +2133,17 @@ namespace sl::menu::ui {
         fclose(fp);
     }
     Menu::Action Menu::OnButtonDialog(Btn b, u64 &out_app_id) {
-        if (m_dialog == Dialog::CrashReport) {
-            if (b == Btn::A || b == Btn::B) { m_dialog = Dialog::None; m_dialog_title.clear(); m_dialog_note.clear(); }
-            return Action::None;
+        if (DialogIsNotice()) {
+            if (b != Btn::A && b != Btn::B) return Action::None;
+            const bool restart = m_dialog == Dialog::ImportDone;
+            m_dialog = Dialog::None; m_dialog_title.clear(); m_dialog_note.clear();
+            // The menu reads the imported files at start: restart to show them.
+            return restart ? Action::Quit : Action::None;
         }
         if (b == Btn::Up || b == Btn::Down) m_dialog_cursor ^= 1;
+        if ((m_dialog == Dialog::ConfirmImport || m_dialog == Dialog::ConfirmImportDiscord) &&
+            (b == Btn::A || b == Btn::B))
+            return OnImportAnswer(b == Btn::A && m_dialog_cursor == 0);
         if (m_dialog == Dialog::ConfirmUpdate && (b == Btn::A || b == Btn::B)) {
             MarkUpdateSeen();
             if (b == Btn::B || m_dialog_cursor == 1) SetStatus("Update any time from Theming > About");
@@ -2166,7 +2176,7 @@ namespace sl::menu::ui {
         }
         return Action::None;
     }
-    // ---- setup wizard -----------------------------------------------------
+    // setup wizard
     // One page per step, all built the same way: progress along the top, a
     // title and a line saying what this step is for, one piece of content,
     // and the buttons at the bottom. The layout step is a gallery of real
@@ -2257,7 +2267,7 @@ namespace sl::menu::ui {
         auto pill  = [&](int x, int y, int w, int h, SDL_Color c) { XbCard((float)x, (float)y, (float)w, (float)h, h / 2.0f, 0.0f, c); };
         const int lhN = m_gfx->LineHeight(FontSize::Normal), lhS = m_gfx->LineHeight(FontSize::Small);
 
-        // ---- heading: the page's title, nothing else ----
+        // heading: the page's title, nothing else
         m_gfx->TextCentered(FontSize::Title, W / 2, 56, t.title, T(pages[step].title));
         constexpr int kTop = 150, kBottom = 618;   // the content band, between heading and hints
 
@@ -2492,6 +2502,7 @@ namespace sl::menu::ui {
 #endif
             if (i == TH_DiscordGame && !m_discord_alerts) continue;   // a part of notifications
             if (i == TH_Passcode && !m_lock_on) continue;
+            if (i == TH_Import && !m_import_avail && m_import_fixes.empty()) continue;   // nothing of another menu here
             v.push_back(i);
         }
         return v;
@@ -2532,6 +2543,7 @@ namespace sl::menu::ui {
             T("Menu entries"),
             T("Screen timeout"), T("Screen timeout (TV)"), T("Ask who's playing"), T("Start as user"), T("Lock screen"), T("Lock passcode"),
             T("Welcome screen"), T("Check for updates"), T("Online count"), T("Nextendo players"), T("Discord notifications"), T("Discord in games"), T("Discord sound"), T("Discord game status"), T("USB file transfer"),
+            T("Bring over a setup"),
             T("About"), T("Back")
         };
         std::vector<std::string> values(labels.size());
@@ -2593,6 +2605,8 @@ namespace sl::menu::ui {
                                  : m_discord_sound == "off" ? T("Off")
                                  : m_discord_sound.substr(0, m_discord_sound.rfind('.'));
         values[TH_Usb]         = !m_usb_mtp ? T("Off") : usb::MtpYieldsToFrameTap() ? T("Frame Tap has it") : T("On");
+        values[TH_Import]      = m_import_src.empty() ? std::string(T("Clear up"))
+                                                      : cfg::import::Names(m_import_src);
         values[TH_About]       = m_upd_available ? T("Update available") : std::string("v") + SL_VERSION;
         {
             char c[32];
@@ -2613,7 +2627,7 @@ namespace sl::menu::ui {
         DrawHint({ {{"up","down"}, "Select"}, {{"a"}, "Open"}, {{"left","right"}, "Change"}, {{"b"}, "Back"} });
     }
 
-    // ---- Music player ------------------------------------------------------
+    // Music player
     // Now playing on the left (cover, title, state), the whole library on the
     // right, a progress bar under both. The list cursor is independent of the
     // playing track: browse freely, A plays what is selected.
@@ -2691,7 +2705,7 @@ namespace sl::menu::ui {
         }
         const int cur = m_music.TrackIndex();
 
-        // ---- now playing ----
+        // now playing
         m_gfx->FillRect(kMuArtX - 2, kMuArtY - 2, kMuArt + 4, kMuArt + 4, WithAlpha(t.dim, 60));
         if (art) {
             m_gfx->DrawImage(art, kMuArtX, kMuArtY, kMuArt, kMuArt, 255);
@@ -2715,7 +2729,7 @@ namespace sl::menu::ui {
         m_gfx->Text(FontSize::Small, kMuArtX, sy, t.dim, Ellipsize(state, sw, FontSize::Small).c_str());
         m_gfx->Text(FontSize::Small, kMuArtX, sy + m_gfx->LineHeight(FontSize::Small) + 4, t.dim, vol);
 
-        // ---- library ----
+        // library
         // m_music_scroll is the top row, chasing whatever keeps the cursor
         // centred - clamped, so a short library starts at the top.
         const float top = (float)std::clamp(m_music_cursor - kMuRows / 2, 0, std::max(0, n - kMuRows));
@@ -2752,7 +2766,7 @@ namespace sl::menu::ui {
                 m_gfx->Text(FontSize::Small, kMuListX + listW - dw, yy, WithAlpha(t.dim, a), dtxt.c_str());
         }
 
-        // ---- progress ----
+        // progress
         const double dur = m_music.Duration(cur);
         const double pos = std::min(m_music.Position(), dur > 0.0 ? dur : 1e9);
         const int barW = W - 80 - kMuArtX;
@@ -2791,7 +2805,7 @@ namespace sl::menu::ui {
             OnButtonMusic(Btn::A);
         }
     }
-    // ---- Homebrew (.nro) browser -------------------------------------------
+    // Homebrew (.nro) browser
     void Menu::LoadHbPins() {
         m_hb_pins.clear();
         FILE *fp = fopen(GetUserConfigPath("homebrew.txt").c_str(), "r");
@@ -2938,7 +2952,7 @@ namespace sl::menu::ui {
         m_screen = Screen::Homebrew;
         m_hb_cursor = 0;
     }
-    // ---- Album (screenshot browser) -----------------------------------------
+    // Album (screenshot browser)
     // The console files captures as
     // sdmc:/Nintendo/Album/<year>/<month>/<day>/<timestamp>-<id>.jpg (.png, .mp4 for
     // clips, played through gfx::VideoPlayer). Walking that fixed
@@ -3109,7 +3123,7 @@ namespace sl::menu::ui {
     Menu::Action Menu::OnButtonAlbum(Btn b) {
         const int n = (int)m_album.size();
 
-        // ---- full screen viewer ----
+        // full screen viewer
         if (m_album_full) {
             AlbumPokeUi();
             const bool clip = m_album_video_active;
@@ -3151,7 +3165,7 @@ namespace sl::menu::ui {
             }
         }
 
-        // ---- list ----
+        // list
         if (b == Btn::B) {
             StopAlbumVideo();        // the list's preview, if one is running
             FreeAlbumTexture();      // don't hold a capture open in the menu
@@ -3461,7 +3475,7 @@ namespace sl::menu::ui {
         DrawHint(m_hb_donor ? "A: Run as app   Y: Applet mode   X: Add to menu   B: Back"
                             : "A: Launch   X: Add to menu   B: Back");
     }
-    // ---- Widgets submenu drawing -------------------------------------------
+    // Widgets submenu drawing
     void Menu::DrawWidgets() {
         const Theme &t = m_theme.Current();
         DrawTopBar("Widgets");
@@ -3876,7 +3890,7 @@ namespace sl::menu::ui {
                         : WrapText(FontSize::Small, m_dialog_note, bw - 60);
         const int nlh = m_gfx->LineHeight(FontSize::Small) + 4;
         const int noteH = (int)note.size() * nlh;
-        const int nopts = m_dialog == Dialog::CrashReport ? 1 : 2;   // a notice has only OK
+        const int nopts = DialogIsNotice() ? 1 : 2;   // a notice has only OK
         int bh = 276 + std::max(0, noteH - nlh) - (2 - nopts) * 48;
         int bx = cx - bw / 2, by = gfx::Gfx::Height / 2 - bh / 2;
         // In the layout's own look (see DrawOptions): XMB a smoked band across
@@ -3930,7 +3944,7 @@ namespace sl::menu::ui {
         if (nopts == 2) DrawHint({ {{"up","down"}, "Choose"}, {{"a"}, "Confirm"}, {{"b"}, "Cancel"} });
     }
 
-    // ---- system modules -------------------------------------------------------
+    // system modules
     std::vector<std::string> Menu::BootModules() {
         std::vector<std::string> out;
         DIR *d = opendir("sdmc:/atmosphere/contents");
@@ -3973,7 +3987,7 @@ namespace sl::menu::ui {
         m_dialog        = Dialog::CrashReport;   // a one-button notice
     }
 
-    // ---- crash reports ------------------------------------------------------
+    // crash reports
     // When a game or homebrew crashes, Atmosphere writes a report and the
     // system comes back to the menu as if nothing happened. This is the
     // "something happened" - the way the stock HOME menu says an app closed
@@ -4069,7 +4083,7 @@ namespace sl::menu::ui {
         m_dialog        = Dialog::CrashReport;
     }
 
-    // ---- Deck layout --------------------------------------------------------
+    // Deck layout
     // The SteamOS gamepad UI, as close as a Switch home menu gets: the selected
     // game as one big hero panel, its neighbours as covers running off to the
     // right, and a row of cards under both carrying news or the Lua widgets.

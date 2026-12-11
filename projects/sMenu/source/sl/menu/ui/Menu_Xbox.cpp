@@ -44,7 +44,7 @@ namespace sl::menu::ui {
         enum { XF_Light, XF_Semi, XF_Bold };   // the faces MText knows
         const char *const kXbFont = "sdmc:/slaunch/fonts/metro/selawksl.ttf";
 
-        // ---- Blades ---------------------------------------------------------
+        // Blades
         constexpr float kBlBow   = 24.0f;   // how far a stack leans on the open blade at mid height
         constexpr int   kBlRowH  = 46;
         constexpr int   kBlRows  = 6;
@@ -112,7 +112,7 @@ namespace sl::menu::ui {
             return SDL_Color{ ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), 255 };
         }
 
-        // ---- Blades, off the main screen ------------------------------------
+        // Blades, off the main screen
         // A settings list fills the blade from under the title band to the legend's.
         constexpr int   kBsY     = 126;
         constexpr int   kBsRowH  = 45;
@@ -127,7 +127,7 @@ namespace sl::menu::ui {
             return std::clamp(scroll - (kBsRows - 1) / 2.0f, 0.0f, (float)std::max(0, count - kBsRows));
         }
 
-        // ---- NXE ------------------------------------------------------------
+        // NXE
         // Measured off the 2008 dashboard at 1280x720: the front panel is the
         // dashboard's own 420x320 at (96, 248), and each one behind it is set
         // against the right edge of the one before, smaller and a little lower.
@@ -192,7 +192,7 @@ namespace sl::menu::ui {
     // The categories, in XmbCat order, as skin files and skin.ini keys name them.
     static const char *const kSkinCat[6] = { "settings", "media", "user", "network", "games", "homebrew" };
 
-    // ---- importing a dashboard's own packages ---------------------------------
+    // importing a dashboard's own packages
     // The Xbox 360 dashboard keeps its pictures in XUIZ packages (res.xzp,
     // shrdres.xzp): a big-endian table of { size, offset, name } then the data.
     // Version 1 names are UTF-16, version 3 ones 8-bit. Nothing from them ships
@@ -1193,7 +1193,7 @@ namespace sl::menu::ui {
             }
         }
 
-        // --- the blades ---
+        // the blades
         for (int c = 0; c < n; c++) {
             const Blade &b = bl[c];
             const SDL_Color base = b.base;
@@ -1406,7 +1406,7 @@ namespace sl::menu::ui {
             flush();
             if (!line.empty()) lines.push_back(line);
         }
-        const int nopts = m_dialog == Dialog::CrashReport ? 1 : 2;   // a notice has only OK
+        const int nopts = DialogIsNotice() ? 1 : 2;   // a notice has only OK
         const int noteH = lines.empty() ? 0 : (int)lines.size() * 26 + 14;
         const int ch = kBpHead + noteH + nopts * kBpRowH + 10, y = std::max(12, (H - ch) / 2);
         const int x = BladesPopup(cw, ch, m_dialog_title.empty() ? std::string(T("Close running application?"))
@@ -1574,7 +1574,7 @@ namespace sl::menu::ui {
             flush();
             if (!line.empty()) lines.push_back(line);
         }
-        const int nopts = m_dialog == Dialog::CrashReport ? 1 : 2;
+        const int nopts = DialogIsNotice() ? 1 : 2;
         const int noteH = lines.empty() ? 0 : (int)lines.size() * 26 + 14;
         const int ch = kBpHead + noteH + nopts * kBpRowH + 10, y = std::max(12, (H - ch) / 2);
         const int x = NxePopup(cw, ch, m_dialog_title.empty() ? std::string(T("Close running application?"))
@@ -1695,7 +1695,7 @@ namespace sl::menu::ui {
         };
         DrawBladesFrame();
 
-        // --- the open blade's contents, gone while a blade sweeps across ---
+        // the open blade's contents, gone while a blade sweeps across
         const float slide = std::min(1.0f, std::abs((float)m_xmb_col - m_xmb_col_scroll) * 1.6f);
         const Uint8 A = (Uint8)(255.0f * (1.0f - slide));
         const XmbColumn &col = m_xmb_cols[m_xmb_col];
@@ -2411,7 +2411,7 @@ namespace sl::menu::ui {
             }
         }
 
-        // --- the rows: the open channel's, and the ones it is changing with ---
+        // the rows: the open channel's, and the ones it is changing with
         for (int c = std::min(ncols - 1, m_xmb_col + 1); c >= std::max(0, m_xmb_col - 1); c--) {
             float yoff, ra;
             NxRow((float)c - m_xmb_col_scroll, yoff, ra);
@@ -2448,7 +2448,7 @@ namespace sl::menu::ui {
             }
         }
 
-        // --- the names: the open channel, and the ones before it above ---
+        // the names: the open channel, and the ones before it above
         for (int c = 0; c < ncols; c++) {
             const float d = (float)c - m_xmb_col_scroll;
             const float al = NxNameAlpha(d);

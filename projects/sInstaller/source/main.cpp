@@ -5,6 +5,7 @@
 #include <curl/curl.h>
 #include <minizip/unzip.h>
 #include "Upgrade.hpp"
+#include <sl/migrate/Launchers.hpp>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <cstdio>
@@ -13,6 +14,7 @@
 #include <functional>
 #include <vector>
 #include <cmath>
+#include <algorithm>
 #include <unistd.h>
 
 static const int W = 1280, H = 720;
@@ -42,7 +44,7 @@ static void Text(TTF_Font *f, int x, int y, Col c, const char *s, bool center = 
     if (tex) { SDL_RenderTexture(g_ren, tex, nullptr, &dst); SDL_DestroyTexture(tex); }
 }
 
-// ---- recursive copy / delete ---------------------------------------------
+// recursive copy / delete
 static int g_total = 0, g_done = 0;
 
 static void CountTree(const std::string &src) {
@@ -309,7 +311,7 @@ static bool IsDisabled() {
     return stat(kQlaunchDisabled, &st) == 0;
 }
 
-// ---- disable / re-enable (stock HOME menu without losing anything) --------
+// disable / re-enable (stock HOME menu without losing anything)
 static bool DisableSlaunch() {
     struct stat st;
     if (stat(kQlaunchLive, &st) != 0) return false;      // nothing live to disable
@@ -325,7 +327,7 @@ static bool EnableSlaunch() {
     return rename(kQlaunchDisabled, kQlaunchLive) == 0;
 }
 
-// ---- full uninstall --------------------------------------------------------
+// full uninstall
 // Remove EVERYTHING sLaunch put on the SD: the qlaunch override and the whole
 // slaunch/ tree (bin, fonts, music, sounds, themes, widgets, icons, lang,
 // config, cache). Leaves the installer NRO so the user can reinstall.
@@ -353,7 +355,7 @@ static bool RemoveEverything() {
     return ok;
 }
 
-// ---- reboot ----------------------------------------------------------------
+// reboot
 // Orderly reboot via spsm (the full shutdown state machine, same thing the
 // reboot_to_payload homebrew uses); raw bpc only as a fallback, since yanking
 // the PMIC from a fully-awake system can leave it half-asleep instead.
@@ -368,7 +370,7 @@ static void RebootSystem() {
     if (R_SUCCEEDED(bpcInitialize())) { bpcRebootSystem(); bpcExit(); }
 }
 
-// ---- version compare -------------------------------------------------------
+// version compare
 static void ParseVer(const char *s, int v[3]) {
     v[0] = v[1] = v[2] = 0;
     if (s && (*s == 'v' || *s == 'V')) s++;
@@ -380,7 +382,7 @@ static int CmpVer(const char *a, const char *b) {   // >0 if a is newer than b
     return 0;
 }
 
-// ---- tiny JSON helpers (GitHub releases API) -------------------------------
+// tiny JSON helpers (GitHub releases API)
 static std::string JsonStr(const std::string &j, const char *key) {
     std::string pat = std::string("\"") + key + "\"";
     size_t p = j.find(pat); if (p == std::string::npos) return "";
@@ -404,7 +406,7 @@ static std::string FindZipUrl(const std::string &j) {
     return "";
 }
 
-// ---- shared progress screen ------------------------------------------------
+// shared progress screen
 // The single painter for every "working on it" screen. The blocking operations
 // below drive it from their own progress callbacks while the main loop is
 // stalled inside them, so anything the main loop draws on that screen has to
@@ -423,7 +425,7 @@ static void DrawProgress(const char *title, double frac, const char *sub,
     if (anim) anim();
 }
 
-// ---- HTTP (GitHub API + release download) ----------------------------------
+// HTTP (GitHub API + release download)
 static size_t WrStr(char *p, size_t s, size_t n, void *u) {
     ((std::string *)u)->append(p, s * n); return s * n;
 }
@@ -479,7 +481,7 @@ static bool HttpDownload(const char *url, const char *path) {
     return ok;
 }
 
-// ---- unzip the release payload onto the SD (preserving user data) -----------
+// unzip the release payload onto the SD (preserving user data)
 static bool ExtractZipPass(const char *zipPath, bool boot_files);
 static bool ExtractZip(const char *zipPath) {
     return ExtractZipPass(zipPath, false) && ExtractZipPass(zipPath, true);
@@ -529,7 +531,7 @@ static bool ExtractZipPass(const char *zipPath, bool boot_files) {
     return ok;
 }
 
-// ---- main-menu tiles -------------------------------------------------------
+// main-menu tiles
 // Shelf-style row (the menu's Shelf mode, minus the scrolling): uniform tiles
 // centred as a group, the selected one lifted by a highlight card and an
 // accent frame. The row is centred either way, so it just gets wider or
@@ -591,30 +593,44 @@ static void DrawTileRow(const Tile *tiles, int count, int cursor) {
     Text(g_fS, W / 2, kTileTop + kTileSize + 78, kDim, tiles[cursor].desc, true);
 }
 
-// ---- dialog ----------------------------------------------------------------
+// dialog
 // Left-aligned at the same x=120 margin as the progress screens, rather than
 // centred, so a dialog doesn't read as a visually different kind of screen.
+// `lines`, when given, go under the subtitle (what else will happen),
+// and the whole dialog moves up to make room for them.
 static void DrawConfirmDialog(const char *title, const char *subtitle,
-                              int cursor, bool isDanger = false) {
+                              int cursor, bool isDanger = false,
+                              const std::vector<std::string> *lines = nullptr) {
     FillRect(0, 0, W, H, kBlack);
 
-    int cy = H / 2 - 60;
+    constexpr int kLineH = 34, kMaxLines = 9;
+    const int n = lines ? (int)std::min(lines->size(), (size_t)kMaxLines) : 0;
+    const int extra = n ? n * kLineH + 24 : 0;
+    int cy = H / 2 - 60 - extra / 2;
+    if (cy < 70) cy = 70;
 
     if (isDanger) Text(g_fL, 120, cy - 80, kRed, "WARNING");
 
     Text(g_fL, 120, cy, kFg, title);
     if (subtitle && subtitle[0])
         Text(g_fM, 120, cy + 60, kDim, subtitle);
+    for (int i = 0; i < n; i++) {
+        // The last place says how many more there are, when they don't all fit.
+        std::string l = "- " + (*lines)[i];
+        if (i == kMaxLines - 1 && lines->size() > (size_t)kMaxLines)
+            l = "- and " + std::to_string(lines->size() - i) + " more";
+        Text(g_fS, 140, cy + 110 + i * kLineH, kFg, l.c_str());
+    }
 
     const char *opts[2] = {"Yes", "No"};
     for (int i = 0; i < 2; i++) {
         bool sel = (i == cursor);
-        int y = cy + 150 + i * 65;
+        int y = cy + 150 + extra + i * 65;
         Text(g_fM, 120, y, sel ? (isDanger ? kRed : kAccent) : kDim, opts[i]);
     }
 }
 
-// ---- Installing / Checking-for-updates animations --------------------------
+// Installing / Checking-for-updates animations
 // Both loop continuously for as long as the screen is up, since the real
 // operation behind them (a file copy, an HTTP request) can finish at any
 // point in the cycle - there's no "done" frame to land on, just a loop that
@@ -725,7 +741,7 @@ int main() {
     SDL_Texture *icSwitch = loadTileIcon("romfs:/ui/switch.png");
     SDL_Texture *icGithub = loadTileIcon("romfs:/ui/github.png");
 
-    // --- installer state ---
+    // installer state
     enum class Screen { MainMenu, ConfirmInstall, ConfirmRemove,
                         Installing, Removing, Done, Failed,
                         Checking, UpToDate, ConfirmUpdate, Downloading, Extracting };
@@ -737,6 +753,24 @@ int main() {
     bool upgrading = QextPayload() && upgrade::HasOldInstall("sdmc:");
     bool rebootAfter = false;   // Done came from an install/update (offer reboot)
 
+    // uLaunch, CardsNX or HomeNX on the card: the Install dialog lists what of
+    // theirs would come back over slaunch, and the install removes it. Their
+    // own settings stay, for slaunch's first run to bring over.
+    sl::migrate::Found other;
+    sl::migrate::Plan cleanup;
+    std::vector<std::string> cleanupLines;
+    std::string cameFrom;       // an install sets it: Done says the setup comes over
+    auto planCleanup = [&] {
+        other = sl::migrate::Detect("sdmc:");
+        cleanup = sl::migrate::PlanCleanup("sdmc:");
+        cleanupLines.clear();
+        for (const auto &f : cleanup.fixes) cleanupLines.push_back(f.what);
+        for (const auto &n : cleanup.notes) cleanupLines.push_back("Yours to do: " + n);
+    };
+    // Any replacement HOME menu makes that folder; only slaunch's own
+    // menu makes this a re-install.
+    auto ours = [] { return upgrade::Exists(std::string("sdmc:") + upgrade::kMenu); };
+
     // Fixed row of actions. Toggle/Remove only join once there is something to
     // toggle or remove - the row is centred either way, so it simply gets
     // narrower or wider. Exit isn't a tile - it's Plus, hinted at the bottom.
@@ -745,9 +779,10 @@ int main() {
     int  instCursor = 0;
     auto buildMenu = [&]() {
         upgrading = QextPayload() && upgrade::HasOldInstall("sdmc:");
-        tiles[0] = { upgrading ? "Upgrade" : installed ? "Re-install" : "Install",
+        const bool reinstall = installed && ours();
+        tiles[0] = { upgrading ? "Upgrade" : reinstall ? "Re-install" : "Install",
                      upgrading ? "Replace the old sSystem version. Your settings are kept"
-                     : installed ? "Copy this build over the installed one"
+                     : reinstall ? "Copy this build over the installed one"
                                : "Copy sLaunch to your SD card",
                      Act::Install, icInstall };
         tiles[1] = { "Update", "Check GitHub for a newer release", Act::Update, icUpdate };
@@ -833,14 +868,14 @@ int main() {
         step(dir_v, held_v, next_v, start_v, move_up,   move_down);
         step(dir_h, held_h, next_h, start_h, move_left, move_right);
 
-        // ---- input ----
+        // input
         if (screen == Screen::MainMenu) {
             if (move_left)  instCursor = (instCursor + tileCount - 1) % tileCount;
             if (move_right) instCursor = (instCursor + 1) % tileCount;
 
             if (down & HidNpadButton_A) {
                 switch (tiles[instCursor].act) {
-                    case Act::Install: dialogCursor = 1; screen = Screen::ConfirmInstall; break;
+                    case Act::Install: dialogCursor = 1; planCleanup(); screen = Screen::ConfirmInstall; break;
                     case Act::Update:  screen = Screen::Checking; break;
                     case Act::Toggle:
                         // A single rename(), so no progress screen, and reversible
@@ -903,7 +938,7 @@ int main() {
         if (screen != lastScreen) { animStartTick = armGetSystemTick(); lastScreen = screen; }
         const u64 animMs = ((armGetSystemTick() - animStartTick) * 1000) / freq;
 
-        // ---- draw ----
+        // draw
         FillRect(0, 0, W, H, kBlack);
 
         if (screen == Screen::MainMenu) {
@@ -912,13 +947,24 @@ int main() {
 
         } else if (screen == Screen::ConfirmInstall) {
             // The dialog paints the whole screen, so nothing is drawn behind it.
-            if (upgrading)
-                DrawConfirmDialog("Upgrade sLaunch?",
-                                  "Replaces the old sSystem version. Your settings are kept.",
-                                  dialogCursor, false);
-            else
-            DrawConfirmDialog(installed ? "Re-install sLaunch?" : "Install sLaunch?",
-                "This will copy files to your SD card.", dialogCursor, false);
+            const std::vector<std::string> *also = cleanupLines.empty() ? nullptr : &cleanupLines;
+            if (upgrading) {
+                DrawConfirmDialog("Upgrade slaunch?",
+                                  also ? "Replaces the old sSystem version, and also:"
+                                       : "Replaces the old sSystem version and keeps your settings.",
+                                  dialogCursor, false, also);
+            } else if (other.Any() && also && !(installed && ours())) {
+                // Only while something of theirs is still live: a settings
+                // folder left behind is not a menu slaunch goes over.
+                const std::string t = "Install slaunch over " + other.Names() + "?";
+                const std::string sub = "Copies slaunch to your SD card and stops " + other.Names() +
+                                        " coming back over it:";
+                DrawConfirmDialog(t.c_str(), sub.c_str(), dialogCursor, false, also);
+            } else {
+                DrawConfirmDialog(installed && ours() ? "Re-install slaunch?" : "Install slaunch?",
+                    also ? "Copies files to your SD card, and also:" : "This will copy files to your SD card.",
+                    dialogCursor, false, also);
+            }
 
         } else if (screen == Screen::ConfirmRemove) {
             DrawConfirmDialog((installed || disabled) ? "Remove sLaunch?" : "Do nothing?",
@@ -946,6 +992,10 @@ int main() {
             Text(g_fM, W / 2, H / 2 - 20, kAccent, "Done", true);
             if (rebootAfter) {
                 Text(g_fS, W / 2, H / 2 + 20, kDim, "A reboot is needed to apply the changes", true);
+                if (!cameFrom.empty()) {
+                    const std::string l = "slaunch offers to bring over your " + cameFrom + " setup when it starts";
+                    Text(g_fS, W / 2, H / 2 + 54, kDim, l.c_str(), true);
+                }
                 Text(g_fS, W / 2, H - 60, kAccent, "A: Reboot now", true);
                 Text(g_fS, W / 2, H - 34, kDim, "B: Exit (reboot later)", true);
             } else {
@@ -982,7 +1032,7 @@ int main() {
 
         SDL_RenderPresent(g_ren);
 
-        // ---- operation logic (run once after first draw) ----
+        // operation logic (run once after first draw)
         if (screen == Screen::Installing && g_total == 0) {
             CountTree("romfs:/payload");
             if (g_total == 0) g_total = 1;
@@ -1004,6 +1054,10 @@ int main() {
                 }
             }
             if (ok) upgrade::RemoveLeftovers("sdmc:");
+            // What the dialog listed, now that slaunch is in place. Not fatal: the
+            // menu offers again whatever didn't take.
+            if (ok && !cleanup.fixes.empty()) sl::migrate::ApplyCleanup(cleanup.fixes);
+            cameFrom = ok && other.Any() ? other.Names() : "";
             // Splash last, and never fatal: a console whose package3 is not the
             // size or shape we expect still gets a working sLaunch, just with
             // the stock boot logo.
@@ -1028,7 +1082,7 @@ int main() {
             screen = ok ? Screen::Done : Screen::Failed;
         }
 
-        // ---- online update ----
+        // online update
         if (screen == Screen::Checking) {
             std::string body;
             if (!HttpGet("https://api.github.com/repos/etonedemid/slaunch/releases/latest", body)) {

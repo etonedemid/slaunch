@@ -7,7 +7,7 @@
 TARGET   := sInstaller
 BUILD    := build
 SOURCES  := source
-INCLUDES := include
+INCLUDES := include ../../libs/sCommon/include
 
 # make SDOUT=../../SdOut-qext for an installer of the qlaunch-ext build.
 SDOUT    ?= ../../SdOut

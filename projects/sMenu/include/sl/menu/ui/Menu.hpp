@@ -16,6 +16,8 @@
 #include <sl/menu/news/News.hpp>
 #include <sl/menu/dbg/Debug.hpp>
 #include <sl/menu/cfg/UserCfg.hpp>
+#include <sl/menu/cfg/Import.hpp>
+#include <sl/migrate/Launchers.hpp>
 #include <sl/menu/usb/Mtp.hpp>
 #include <sl/menu/net/Ota.hpp>
 #include <sl/menu/mii/MiiScene.hpp>
@@ -269,7 +271,27 @@ namespace sl::menu::ui {
                             MiiPicker };
         enum class Dialog { None, ConfirmCloseForLaunch, ConfirmCloseGame, ConfirmPower,
                             ConfirmRetroArch, ConfirmDelete, ConfirmUpdate,
-                            CrashReport };   // a notice: one OK, no choice
+                            ConfirmImport, ConfirmImportDiscord,
+                            CrashReport,    // a notice: one OK, no choice
+                            ImportDone };   // a notice too, whose OK restarts the menu
+        bool DialogIsNotice() const { return m_dialog == Dialog::CrashReport || m_dialog == Dialog::ImportDone; }
+
+        // Brings a setup over from the HOME menu before slaunch - uLaunch,
+        // CardsNX or HomeNX - and clears what of it could come back over
+        // slaunch. The menu offers it once per account when the main screen
+        // first comes up, and Theming offers it any time. See Menu_Import.cpp.
+        bool m_import_checked = false;   // looked for one this run
+        bool m_import_avail   = false;   // Theming shows the row
+        bool m_import_discord = false;   // yes to the Discord sign-in
+        int  m_import_step    = 0;       // 1: a frame of "Bringing...", 2: do it
+        std::vector<cfg::import::Source> m_import_src;
+        std::vector<sl::migrate::Fix>    m_import_fixes;
+        void   CheckImport();
+        bool   FindImport();             // anything to bring over or clear up
+        void   AskImport();
+        Action OnImportAnswer(bool yes);
+        void   RunImport();
+        void   MarkImportAsked();
         // Once per start: anything that crashed since the menu last looked
         // left a report in atmosphere/crash_reports (fatal_reports for a
         // fatal error), and gets a dialog saying so. See the definition.
@@ -308,7 +330,7 @@ namespace sl::menu::ui {
         Action OnButtonAbout(Btn b);
         void   DrawAbout();
 
-        // ---- network screen -------------------------------------------------
+        // network screen
         // nifm answers over IPC, so the values are polled on a timer and cached
         // rather than read per frame.
         Action OnButtonNetwork(Btn b);
@@ -343,7 +365,7 @@ namespace sl::menu::ui {
         int       m_net_cursor = 0;
         u64       m_net_tick   = 0;
 
-        // ---- power screen ---------------------------------------------------
+        // power screen
         // Replaces the old "+ sleeps immediately": sleep, restart, power off, and
         // (when payloads are present on the SD) chainloading one of them.
         Action OnButtonPower(Btn b);
@@ -367,7 +389,7 @@ namespace sl::menu::ui {
         std::string m_dialog_title;
         std::string m_dialog_note;                  // optional line under it
 
-        // ---- play statistics (pdm) -----------------------------------------
+        // play statistics (pdm)
         // Total play time / last played per title, for the two play-based sorts
         // and the info line on the main screen. Queried on a worker so the pdm
         // round-trips never sit on a frame.
@@ -543,7 +565,7 @@ namespace sl::menu::ui {
         Action OnButtonHomebrew(Btn b);
         void OpenHomebrewBrowser();       // scan (lazily) + show the .nro list
 
-        // ---- Album (screenshot browser) -------------------------------------
+        // Album (screenshot browser)
         // Screenshots live under sdmc:/Nintendo/Album/<year>/<month>/<day>/.
         // Exactly one image is ever decoded at a time - the selected one - and
         // it is freed the moment the cursor moves off it. A console can hold
@@ -551,7 +573,7 @@ namespace sl::menu::ui {
         // straightforward way to run the menu out of memory.
         Action OnButtonAlbum(Btn b);
         void   OpenAlbumViewer(bool videos = false);   // scan + show the browser; videos: clips only
-        // ---- tiles (UiMode::Grid) -------------------------------------------
+        // tiles (UiMode::Grid)
         // A Windows 8 / Windows Phone start screen: flat tiles on a fixed unit
         // grid, some of them live. Games are one unit; the Album and Music tiles
         // are two wide and show content rather than an icon.
@@ -582,7 +604,7 @@ namespace sl::menu::ui {
         int  m_tile_cols = 9;
         int  m_tile_rows = 4;
 
-        // ---- per-entry tile customisation -----------------------------------
+        // per-entry tile customisation
         // Size and colour, keyed by ItemKey and persisted to config/tiles.txt.
         // A key with no matching entry anywhere else is also how a widget tile
         // is remembered - the config is the only record that it exists.
@@ -973,7 +995,7 @@ namespace sl::menu::ui {
         u64 m_cache_msg_tick = 0;
         int m_cache_built    = 0;
 
-        // ---- background hero decode -----------------------------------------
+        // background hero decode
         // The two panels on the back of a case are heroes: 1920x620 at source,
         // two per title, and only ever seen if you turn a box round. That makes
         // them the least important thing the shelf draws and by some way the
@@ -1000,7 +1022,7 @@ namespace sl::menu::ui {
         std::unordered_map<u64, FlowShots> m_shots;
         const FlowShots &FlowBackShots(const MenuItem &it);
 
-        // ---- background art loader ------------------------------------------
+        // background art loader
         // Covers, box scans and hero art are read from the texture cache (or
         // decoded and cached) on one worker; the main thread only uploads the
         // finished surfaces. Art that is not ready yet is simply not drawn
@@ -1035,7 +1057,7 @@ namespace sl::menu::ui {
         // built when missing and never returned.
         static SDL_Surface *LoadArt(int kind, u64 id, bool warm, bool &built);
 
-        // ---- SteamGridDB cover fetch ---------------------------------------
+        // SteamGridDB cover fetch
         // One title at a time on a worker, newest request wins, results land in
         // covers/<titleid>.jpg and are picked up by FlowCover on the next frame.
         // The key is read from config/steamgriddb.txt and never ships with the
@@ -1127,7 +1149,7 @@ namespace sl::menu::ui {
         bool m_steam_dead = false;
         bool        RawgKeyPresent();
 
-        // ---- launch animation -----------------------------------------------
+        // launch animation
         // A short bounce on the chosen case before Flow hands off, so launching
         // reads as a deliberate act rather than the picture vanishing.
         // Appear fade, the mirror of the launch fade. The menu comes up over
@@ -1165,7 +1187,7 @@ namespace sl::menu::ui {
         // Progress 0..1, or -1 when no animation is running.
         float  LaunchAnimT() const;
 
-        // ---- cover picker ---------------------------------------------------
+        // cover picker
         // Name matching picks one grid out of however many SteamGridDB holds,
         // and it is often not the one you would have chosen. This lists them all
         // and lets you take the one you want.
@@ -1277,7 +1299,7 @@ namespace sl::menu::ui {
         void DrawMusic();           // menu-music controls
         void DrawHomebrew();        // .nro browser
         void DrawAlbum();           // screenshot browser + fullscreen viewer
-        // ---- Deck layout ----------------------------------------------------
+        // Deck layout
         void DrawMainDeck();        // hero + cover row + card row
         void DrawDeckMenu();        // side menu: everything that isn't a game
         void DrawDeckMenuClosing(float u);       // tail of closing it; see definition
@@ -1594,7 +1616,7 @@ namespace sl::menu::ui {
         float m_grid_hl_x   = -1.0f;
         float m_grid_hl_y   = 0.0f;
 
-        // ---- XMB (PSP cross-media bar) --------------------------------------
+        // XMB (PSP cross-media bar)
         // The bar is a fixed set of columns in the PSP's own order; each holds
         // the indices of the m_items that belong to it. Built once whenever the
         // item list changes, so navigating and drawing never rescan m_items
@@ -1664,7 +1686,7 @@ namespace sl::menu::ui {
         float m_oobe_scroll  = 0.0f;
 
         // Music + Widgets submenus
-        // ---- File manager (Menu_Files.cpp) -----------------------------------
+        // File manager (Menu_Files.cpp)
         struct FmEntry { std::string name; bool dir = false; long long size = -1; };
         enum class FmOp { None, Copy, Move, Delete };
         enum class FmAction { Copy, Cut, Paste, Rename, Delete, NewFolder, AddToMenu, RemoveFromMenu };
@@ -1766,7 +1788,7 @@ namespace sl::menu::ui {
         u64        m_status_secs  = 3;   // how long the current status stays up
         bool       m_upd_told     = false;   // home notice shown for m_upd_latest
 
-        // ---- Metro: the Xbox 360 dashboard (Menu_Metro.cpp) -------------------
+        // Metro: the Xbox 360 dashboard (Menu_Metro.cpp)
         // Pivot tabs over a strip of panels, one open at a time with its
         // neighbours peeking in at the edges; each panel is a fixed set of tiles
         // laid out the way the 2012 dashboard laid them out. Built from m_items
