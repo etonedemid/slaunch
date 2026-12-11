@@ -749,6 +749,12 @@ namespace sl::menu::ui {
         struct LogLine { bool head; const char *text; };
         // Newest first. Headers are version tags; the rest are one-line summaries.
         inline const LogLine kChangelog[] = {
+            { true,  "v2.6.0" },
+            { false, "Moving from uLaunch, CardsNX or HomeNX? slaunch offers to bring over your folders, order, names, hidden games, homebrew, icons, covers and wallpapers" },
+            { false, "Theming > Bring over a setup brings it over again any time, and can clear up after the old menu" },
+            { false, "The installer lists and removes what would put uLaunch, CardsNX or HomeNX back over slaunch" },
+            { false, "Metro: every HOME from a game opens the Guide over it, where Close ends the game" },
+            { false, "Bluetooth, Music, Network and Themes show their icons in every layout" },
             { true,  "v2.5.3" },
             { false, "Games no longer crash the console's audio (2162-0002): the menu lets go of the speakers while a game runs, so Discord pop-ups over a game are silent" },
             { false, "No more freeze after closing a game with a big library: icons are read from the system only when new or updated" },
