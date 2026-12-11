@@ -220,6 +220,9 @@ namespace sl::menu::ui {
 
         void SetSuspendedApp(u64 app_id);
         void ClearSuspendedApp();
+        // HOME pressed while a game had the screen, and the game still runs:
+        // Metro's Guide comes up over it (issue #36).
+        void OnHomeFromGame();
 
         // The daemon signals this when the SD card is pulled out while powered on.
         // The menu then shows a full-screen warning until the daemon reboots (all

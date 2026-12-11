@@ -1187,10 +1187,15 @@ static void GrowHeap() {
 extern "C" void __libnx_init_time(void);
 extern "C" void qext_set_before_home(void (*hook)(void));
 
+// The loader calls the hook below only for HOME over a running game, just before
+// it brings the menu back with onOpen; this tells onOpen that was why.
+static bool g_HomeFromGame = false;
+
 // The game's last frame, for Metro's Guide, written beside the path and renamed in
 // so it is never half there. Only while the menu keeps the flag file, since the
 // capture costs the HOME press its time.
 static void CaptureHomeFrame() {
+    g_HomeFromGame = true;
     remove(smi::HomeFramePath);
     struct stat st;
     if (stat(smi::HomeFrameFlag, &st) != 0) return;
@@ -1309,6 +1314,8 @@ void onPowerButton(void) { OnSleepRequested(); }
 
 // Back from a game, an applet or sleep.
 void onOpen(void) {
+    const bool home = g_HomeFromGame;   // taken whatever happens next, so it never goes stale
+    g_HomeFromGame = false;
     OnSleepFinished();   // the loader has just refreshed its titles; MenuFrame sees any change
     // Asked for while a game had the screen: sSystem ignores that case too, and
     // restarting the moment the user comes back would be a surprise.
@@ -1320,6 +1327,7 @@ void onOpen(void) {
     if (g_Run->has_suspended) g_UI->SetSuspendedApp(g_Run->suspended_id);
     else                      g_UI->ClearSuspendedApp();
     g_UI->ShowPendingError();
+    if (home && g_Run->has_suspended) g_UI->OnHomeFromGame();   // not over an error it showed
 }
 
 // Our loader patch calls this after onOpen when the console wakes. inGame: a

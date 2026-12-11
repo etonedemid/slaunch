@@ -505,6 +505,12 @@ int main(int argc, char **argv) {
                     case ']': b = Btn::R;     break;
                     case 't': trig_until = elapsed_ms() + 1300; break;   // hold ZL+ZR
                     case 'h': { u64 id = 0; run(ui.OnHomeButton(id), id); break; }   // HOME
+                    // HOME over the running game (--suspended): what the console's
+                    // onOpen does once the loader has captured the game's frame.
+                    case 'g':
+                        if (suspended) { ui.SetSuspendedApp(suspended); ui.OnHomeFromGame(); }
+                        break;
+                    case 'q': ui.ClearSuspendedApp(); suspended = 0; break;   // the game quit
                     default:  break;
                 }
                 nav_i++;

@@ -624,13 +624,18 @@ namespace sl::menu::ui {
             if (stat(sl::smi::HomeFrameFlag, &st) != 0)
                 if (FILE *ff = fopen(sl::smi::HomeFrameFlag, "w")) fclose(ff);
         }
-        // Over a game the Guide sits on the game itself, as the daemon caught
+        // The game under the Guide has ended (it quit after B went back to it,
+        // say): only the dashboard is left to show.
+        if (m_metro_guide_game && !m_suspended) m_metro_guide = m_metro_guide_game = false;
+        // Over a game the Guide sits on the game itself, as the loader caught
         // it when HOME was pressed. Without a capture, on the dashboard.
         if (m_metro_guide && m_metro_guide_game) {
             if (!m_metro_frame_tried) {
                 m_metro_frame_tried = true;
                 struct stat st;
-                if (stat(sl::smi::HomeFramePath, &st) == 0 && st.st_size > 0)
+                // A broken JPEG takes the menu down in libjpeg, so only a whole one.
+                if (stat(sl::smi::HomeFramePath, &st) == 0 && st.st_size > 0 &&
+                    net::ImageLooksWhole(sl::smi::HomeFramePath))
                     m_metro_frame = m_gfx->LoadImage(sl::smi::HomeFramePath);
             }
             if (m_metro_frame) {
@@ -1195,6 +1200,21 @@ namespace sl::menu::ui {
                 out.push_back({ T("Turn Off"), GA_Kind, (int)ItemKind::Power });
                 break;
         }
+    }
+
+    // The menu stays loaded while a game runs, so DrawMainMetro's first frame
+    // is long past: each HOME from the game opens the Guide here, over the
+    // picture the loader has just taken of it, which replaces the last one.
+    void Menu::OnHomeFromGame() {
+        if (m_metro_frame) { m_gfx->FreeImage(m_metro_frame); m_metro_frame = nullptr; }
+        m_metro_frame_tried = false;
+        if (m_ui_mode != UiMode::Metro || !m_suspended) return;
+        if (m_dialog != Dialog::None || m_options_open || Locked()) return;
+        // From my games too: the Guide is part of the dashboard, and B from it
+        // goes back to the game either way.
+        if (m_screen == Screen::MetroGames) m_screen = Screen::Main;
+        if (m_screen != Screen::Main) return;
+        MetroOpenGuide(true);
     }
 
     void Menu::MetroOpenGuide(bool over_game) {
