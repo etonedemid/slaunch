@@ -3858,6 +3858,9 @@ namespace sl::menu::ui {
         const char *file = nullptr;
         switch (kind) {
             case ItemKind::Theming:      file = "theming";      break;
+            // The theme list (Metro's Themes tile) wears the same palette, as
+            // the NXE and Blades skins draw it.
+            case ItemKind::Themes:       file = "theming";      break;
             case ItemKind::RandomGame:   file = "random";       break;
             // Games themselves always draw their own title icon, so this is only
             // ever reached for the XMB Game category header. It used to borrow
@@ -3905,6 +3908,14 @@ namespace sl::menu::ui {
             if (!tex) {
                 char path[64];
                 snprintf(path, sizeof(path), "sdmc:/slaunch/icons/%s.png", file);
+                tex = m_gfx->LoadGlyph(path, 0, 0);
+            }
+            // The built-in set has no music, media, wifi or bluetooth glyph, so
+            // those entries drew empty (Metro's Bluetooth and Music tiles among
+            // them). The bundled Minimal pack ships all four.
+            if (!tex) {
+                char path[96];
+                snprintf(path, sizeof(path), "sdmc:/slaunch/icon_packs/Minimal/%s.png", file);
                 tex = m_gfx->LoadGlyph(path, 0, 0);
             }
         }
