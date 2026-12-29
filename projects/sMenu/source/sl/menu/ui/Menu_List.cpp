@@ -262,14 +262,19 @@ namespace sl::menu::ui {
             if (m_backdrop == Backdrop::Screenshot && game && !m_bd_noshot.count(it.app_id)) {
                 // A screenshot first; the wide key art (hero) is the PS4's own
                 // kind of background and far more titles have one.
+                // The user's own art goes first, so a background chosen in the
+                // picker is not hidden behind a downloaded screenshot.
                 struct stat st {};
                 bool found = false;
-                for (const char *suffix : { "_s0.jpg", "_hero.jpg" }) {
-                    const std::string custom = CustomArt(it.app_id, suffix[1] == 's' ? "shot1" : "hero");
+                for (const char *name : { "shot1", "hero" }) {
+                    const std::string custom = CustomArt(it.app_id, name);
                     if (!custom.empty()) { snprintf(m_bdj_path, sizeof(m_bdj_path), "%s", custom.c_str()); found = true; break; }
+                }
+                for (const char *suffix : { "_s0.jpg", "_hero.jpg" }) {
+                    if (found) break;
                     snprintf(m_bdj_path, sizeof(m_bdj_path), "sdmc:/slaunch/covers/%016llX%s",
                              (unsigned long long)it.app_id, suffix);
-                    if (stat(m_bdj_path, &st) == 0) { found = true; break; }
+                    if (stat(m_bdj_path, &st) == 0) found = true;
                 }
                 if (found) {
                     wait = true;   // decoding; the old background stays until it lands
