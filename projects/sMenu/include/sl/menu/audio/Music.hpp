@@ -73,6 +73,16 @@ namespace sl::menu::audio {
         // the current track where it is. Playback is left alone.
         void Rescan();
 
+        // Title themes: sdmc:/slaunch/music/titles holds one file per game,
+        // named by its title ID (0100ABCD12345000.mp3) or by its name as the
+        // menu shows it ("Halo.mp3"; case and punctuation do not matter).
+        // Called every frame with what the cursor rests on (app_id 0 and an
+        // empty name for nothing). Once it has rested there a moment, that
+        // game's theme fades in and loops while the playlist fades out and
+        // pauses; leaving it fades the playlist back in where it stopped.
+        void SetFocus(u64 app_id, const std::string &name);
+        bool ThemePlaying() const { return m_theme_audio != nullptr; }
+
     private:
         void ScanTracks();
         void LoadState();
@@ -101,6 +111,34 @@ namespace sl::menu::audio {
         double m_pos      = 0.0;     // seconds into the current track
         MIX_Track *m_track = nullptr;
         MIX_Audio *m_music = nullptr; // the current track, decoded as it plays
+
+        // --- title themes ---
+        void ScanThemes();
+        std::string ThemeFor(u64 app_id, const std::string &name) const;
+        void UpdateThemes();
+        void StopTheme(int fade_ms);
+        void ApplyDuck();
+        static void ThemeTrampoline(void *self);
+
+        std::vector<std::pair<std::string, std::string>> m_themes;   // key, path
+        MIX_Track  *m_theme_track = nullptr;
+        MIX_Audio  *m_theme_audio = nullptr;   // the theme playing now
+        std::string m_theme_path;              // ...and its file
+        bool        m_theme_stopping = false;  // fading out; released once it is silent
+        u64         m_focus_app   = 0;         // what the cursor is on...
+        std::string m_focus_name;
+        std::string m_focus_path;              // ...and its theme ("" = none)
+        u64         m_focus_tick  = 0;         // when the cursor got there
+        // One load at a time, on a worker: opening a file must not stall a scroll.
+        Thread      m_theme_thread{};
+        bool        m_theme_thread_running = false;
+        std::atomic<bool> m_theme_loading{false};
+        std::string m_theme_load_path;         // what the worker is opening
+        MIX_Audio  *m_theme_loaded = nullptr;  // what it opened (null: failed)
+        // Playlist volume factor, 1 = full, eased towards 0 while a theme plays.
+        float       m_duck        = 1.0f;
+        u64         m_duck_tick   = 0;
+        bool        m_paused_for_theme = false;
     };
 
 } // namespace sl::menu::audio
