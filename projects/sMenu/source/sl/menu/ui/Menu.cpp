@@ -3652,8 +3652,20 @@ namespace sl::menu::ui {
         // Both of these are built by that worker, so they stay untouched until it
         // has been joined - reading a half-constructed mixer or widget list is
         // exactly the kind of race that only shows up on someone else's console.
-        if (m_deferred_joined)
+        if (m_deferred_joined) {
+            // Title themes: tell the music which game the cursor rests on. Only
+            // on the HOME screen itself, with nothing open over it and nothing
+            // launching; anywhere else the playlist has the floor.
+            const MenuItem *focus = nullptr;
+            if (m_screen == Screen::Main && !m_options_open && m_launch_tick == 0 &&
+                m_cursor >= 0 && m_cursor < (int)m_items.size()) {
+                const MenuItem &it = m_items[m_cursor];
+                if (it.kind == ItemKind::Game || it.kind == ItemKind::Homebrew) focus = &it;
+            }
+            static const std::string kNone;
+            m_music.SetFocus(focus ? focus->app_id : 0, focus ? focus->name : kNone);
             m_music.Update();   // advance playback position / roll to the next track
+        }
 
         // Welcome screen bows out on its own once the jingle has played.
         if (m_screen == Screen::Welcome) {
