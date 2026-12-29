@@ -411,19 +411,21 @@ namespace sl::menu::ui {
         DrawXmbHeader(m_xmb_ps3 && m_search.empty() ? "" : header.c_str());
         const int tabY = XmbTabY();
 
+        const float go = LaunchPart(0.0f, 0.35f);   // launching: the cross goes, its icon stays (DrawLaunch)
+
         // --- category row ----------------------------------------------------
         // RetroArch tweens every tab between a passive and an active zoom and
         // alpha as the row slides; distance from the anchor stands in for that
         // tween here, which gives the same result without a tween queue.
         for (int c = 0; c < (int)m_xmb_cols.size(); c++) {
             const float d  = (float)c - m_xmb_col_scroll;
-            const int   cx = kXmbAnchorX + (int)(d * kXmbSpacingH);
+            const int   cx = kXmbAnchorX + (int)(d * kXmbSpacingH * (1.0f + 0.5f * go));
             if (cx < -kXmbIcon || cx > W + kXmbIcon) continue;
 
             const float prox = std::max(0.0f, 1.0f - std::abs(d));
             const float zoom = kXmbZoomPassive + (kXmbZoomActive - kXmbZoomPassive) * prox;
             const int   sz   = (int)(kXmbIcon * zoom);
-            const Uint8 a    = (Uint8)(255.0f * (0.75f + 0.25f * prox));
+            const Uint8 a    = (Uint8)(255.0f * (0.75f + 0.25f * prox) * (1.0f - go));
 
             if (SDL_Texture *icon = SystemIcon(XmbCatIconKind(m_xmb_cols[c].cat))) {
                 const int ix = cx - sz / 2, iy = tabY - sz / 2;
@@ -435,7 +437,7 @@ namespace sl::menu::ui {
                 const std::string &lb = m_xmb_cols[c].label;
                 const std::string  nm = lb.empty() ? XmbCatName(m_xmb_cols[c].cat) : lb;
                 m_gfx->TextCentered(FontSize::Small, cx, tabY + sz / 2 + 4,
-                                    WithAlpha(t.title, (Uint8)(255.0f * prox)),
+                                    WithAlpha(t.title, (Uint8)(a * prox)),
                                     Ellipsize(nm, 2 * kXmbSpacingH - 16, FontSize::Small).c_str());
             }
         }
@@ -444,7 +446,11 @@ namespace sl::menu::ui {
         // The whole column fades out and back while the category row slides, so
         // the two axes never look like two independent lists.
         const float slide = std::min(1.0f, std::abs((float)m_xmb_col - m_xmb_col_scroll));
-        const Uint8 listA = (Uint8)(255.0f * (1.0f - slide));
+        const Uint8 listA = (Uint8)(255.0f * (1.0f - slide) * (1.0f - go));
+        if (count > 0) {
+            const int sz = (int)(kXmbIcon * kXmbZoomActive), cy = (int)XmbRowY((float)m_xmb_item - m_xmb_item_scroll);
+            LaunchMark({ kXmbAnchorX - sz / 2, cy - sz / 2, sz, sz });
+        }
         if (listA <= 8 || count == 0) {
             DrawStatusHint({ {{"a"}, "Select"}, {{"y"}, "Search"},
                          {{"l","r"}, XmbShoulderHint()}, {{"x"}, "Options"} });
@@ -469,7 +475,7 @@ namespace sl::menu::ui {
             const int   sz   = (int)(kXmbIcon * zoom);
             const Uint8 a    = (Uint8)(listA * fade * al);
 
-            DrawXmbIcon(m_items[col.items[i]], kXmbAnchorX, cy, sz, a);
+            if (!sel || !Launching()) DrawXmbIcon(m_items[col.items[i]], kXmbAnchorX, cy, sz, a);
 
             // Labels share one left edge whatever their icon's current size, so
             // the text column stays straight while the icons breathe around the
@@ -502,8 +508,8 @@ namespace sl::menu::ui {
             if (!info.empty()) info += "   ";
             info += T("Update available");
         }
-        TextOnline(FontSize::Small, textX, selY + m_gfx->LineHeight(FontSize::Normal) / 2 + 6,
-                   WithAlpha(t.dim, listA), Ellipsize(info, W - 120 - textX, FontSize::Small), sel);
+        TextAligned(FontSize::Small, textX, selY + m_gfx->LineHeight(FontSize::Normal) / 2 + 6,
+                    WithAlpha(t.dim, listA), Ellipsize(info, W - 120 - textX, FontSize::Small));
 
         // Position within the category, bottom right, as RetroArch places its
         // entry index.

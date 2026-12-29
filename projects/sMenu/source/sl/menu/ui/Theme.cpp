@@ -126,7 +126,7 @@ namespace sl::menu::ui {
         // just clamping left m_current silently pointing at whichever theme
         // slid into its old slot instead of the one it was on.
         auto reindex = [&](int &idx) {
-            if (idx == i)      idx -= 1; // it was the one just deleted
+            if (idx == i)      idx = kDefaultTheme; // it was the one just deleted
             else if (idx > i)  idx -= 1; // it shifted down
             if (idx >= Count()) idx = Count() - 1;
             if (idx < 0)        idx = 0;
@@ -149,6 +149,10 @@ namespace sl::menu::ui {
     void ThemeManager::Load() {
         InitBuiltins();
         m_custom.clear();
+        // A theme only previewed is not the one to go back to, and neither is a
+        // custom one of the account before.
+        if (m_applied >= BuiltinThemeCount) m_applied = kDefaultTheme;
+        Select(m_applied);
         if (!g_sd_ok) return; // no SD -> defaults only
 
         FILE *fp = fopen(ThemeCfgPath().c_str(), "r");
@@ -157,9 +161,9 @@ namespace sl::menu::ui {
         int want_current = m_current;
         int saved_builtins = 5;   // files from before "builtins" was written had 5
         bool seen_fx_a = false, seen_fx_b = false;
-        char line[160];
-        while (fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
+        std::string text;
+        while (cfg::ReadLine(fp, text)) {
+            char *line = text.data();
             char *eq = strchr(line, '=');
             if (!eq) continue;
             *eq = '\0';
@@ -267,7 +271,7 @@ namespace sl::menu::ui {
         }
         // A custom theme keeps its place when built-ins are added before it.
         if (want_current >= saved_builtins) want_current += BuiltinThemeCount - saved_builtins;
-        Select(want_current);
+        Select(want_current < Count() ? want_current : kDefaultTheme);
         m_applied = m_current;
     }
 
@@ -276,7 +280,7 @@ namespace sl::menu::ui {
         if (!g_sd_ok) return;
         cfg::EnsureDir();
 
-        FILE *fp = fopen(ThemeCfgPath().c_str(), "w");
+        cfg::Writer fp(ThemeCfgPath());
         if (!fp) return;
         fprintf(fp, "current=%d\n", m_current);
         fprintf(fp, "builtins=%d\n", BuiltinThemeCount);
@@ -311,7 +315,6 @@ namespace sl::menu::ui {
             fprintf(fp, "c%d_wallpaper_blur_radius=%d\n",   i, c.wallpaper_blur_radius);
             fprintf(fp, "c%d_wallpaper_snow=%d\n",          i, c.wallpaper_snow);
         }
-        fclose(fp);
     }
 
 } // namespace sl::menu::ui

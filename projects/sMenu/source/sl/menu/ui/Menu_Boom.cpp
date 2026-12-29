@@ -216,7 +216,7 @@ namespace sl::menu::ui {
 
         if (m_boom_state == Off) {
             const bool idle = m_screen == Screen::Main && m_dialog == Dialog::None &&
-                              !m_options_open && m_launch_tick == 0;
+                              !m_options_open && m_launch_tick == 0 && m_return == Return::Off;
             if (!idle || !m_trig_tick || m_trig_spent ||
                 (now - m_trig_tick) * 1000 / armGetSystemTickFreq() < kHoldMs) return;
             m_trig_spent = true;                         // one boom per hold
@@ -485,7 +485,7 @@ namespace sl::menu::ui {
         if (m_boom_state == Flying)
             for (int s = 0; s < kSubsteps; s++) StepBoom(dt / kSubsteps);
 
-        DrawBackground();
+        DrawBackdrop();
         float shake_x = 0.0f, shake_y = 0.0f;
         if (m_boom_state == Flying && t < 0.4f) {
             const float k = (1.0f - t / 0.4f) * 14.0f;

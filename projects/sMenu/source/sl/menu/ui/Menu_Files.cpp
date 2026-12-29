@@ -23,7 +23,7 @@
 namespace sl::menu::ui {
 
     namespace {
-        constexpr int kFmRowH = 44, kFmTop = 118, kFmRows = 11;
+        constexpr int kFmTop = 118, kFmRows = 11;
 
         bool IsImage(const std::string &n) {
             const char *e = strrchr(n.c_str(), '.');
@@ -34,9 +34,8 @@ namespace sl::menu::ui {
             const char *e = strrchr(n.c_str(), '.');
             return e && !strcasecmp(e, ".nro");
         }
-        std::string Join(const std::string &dir, const std::string &name) {
-            return (!dir.empty() && dir.back() == '/') ? dir + name : dir + "/" + name;
-        }
+        std::string Join(const std::string &dir, const std::string &name) { return FileJob::Join(dir, name); }
+        bool Exists(const std::string &p) { return FileJob::Exists(p); }
         std::string Parent(const std::string &path) {
             const size_t s = path.find_last_of('/');
             if (s == std::string::npos || path.compare(0, 6, "sdmc:/") != 0 || path.size() <= 6)
@@ -59,24 +58,6 @@ namespace sl::menu::ui {
             struct stat st {};
             return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
         }
-        bool Exists(const std::string &p) {
-            struct stat st {};
-            return stat(p.c_str(), &st) == 0;
-        }
-        // "name (copy)", "name (2)", ... - whichever is free, keeping the extension.
-        std::string FreeName(const std::string &dir, const std::string &name) {
-            if (!Exists(Join(dir, name))) return Join(dir, name);
-            const size_t dot = name.find_last_of('.');
-            const bool ext = dot != std::string::npos && dot > 0;
-            const std::string stem = ext ? name.substr(0, dot) : name;
-            const std::string tail = ext ? name.substr(dot) : std::string();
-            for (int i = 1; i < 1000; i++) {
-                const std::string cand = stem + (i == 1 ? std::string(" (copy)")
-                                                        : " (" + std::to_string(i) + ")") + tail;
-                if (!Exists(Join(dir, cand))) return Join(dir, cand);
-            }
-            return Join(dir, name + ".copy");
-        }
     }
 
     // ---- listing ----------------------------------------------------------------
@@ -98,6 +79,12 @@ namespace sl::menu::ui {
             return strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
         });
         if (m_fm_cursor >= (int)m_fm_list.size()) m_fm_cursor = std::max(0, (int)m_fm_list.size() - 1);
+    }
+    void Menu::FmRescan() {
+        const std::string at = m_fm_cursor < (int)m_fm_list.size() ? m_fm_list[m_fm_cursor].name : std::string();
+        FmScan();
+        for (int i = 0; i < (int)m_fm_list.size(); i++)
+            if (m_fm_list[i].name == at) { m_fm_cursor = i; break; }
     }
     void Menu::OpenFileManager() {
         m_screen = Screen::Files;
@@ -181,7 +168,7 @@ namespace sl::menu::ui {
         m_bd_noshot.erase(id);
         m_bd_key.clear();                                  // the background looks again
         m_icons.Drop(id);
-        for (auto &kv : m_folder_art) kv.second.have = 0;  // folder faces use the icons
+        StaleFaces();  // folder faces use the icons
         m_art_epoch++;                                     // in-flight loads are stale
     }
 
@@ -196,96 +183,16 @@ namespace sl::menu::ui {
     }
 
     // ---- background copy / move / delete ---------------------------------------
-    namespace {
-        u64 TreeBytes(const std::string &p) {
-            struct stat st {};
-            if (stat(p.c_str(), &st) != 0) return 0;
-            if (!S_ISDIR(st.st_mode)) return (u64)st.st_size;
-            u64 total = 0;
-            if (DIR *d = opendir(p.c_str())) {
-                while (struct dirent *e = readdir(d))
-                    if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
-                        total += TreeBytes(Join(p, e->d_name));
-                closedir(d);
-            }
-            return total;
-        }
-    }
-    bool Menu::FmCopyTree(const std::string &src, const std::string &dst) {
-        if (m_fm_cancel.load()) return false;
-        if (IsDir(src)) {
-            if (mkdir(dst.c_str(), 0777) != 0 && !IsDir(dst)) return false;
-            bool ok = true;
-            if (DIR *d = opendir(src.c_str())) {
-                while (struct dirent *e = readdir(d)) {
-                    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-                    if (!FmCopyTree(Join(src, e->d_name), Join(dst, e->d_name))) { ok = false; break; }
-                }
-                closedir(d);
-            }
-            return ok;
-        }
-        FILE *in = fopen(src.c_str(), "rb");
-        if (!in) return false;
-        FILE *out = fopen(dst.c_str(), "wb");
-        if (!out) { fclose(in); return false; }
-        std::vector<char> buf(1 << 20);
-        bool ok = true;
-        size_t n;
-        while ((n = fread(buf.data(), 1, buf.size(), in)) > 0) {
-            if (m_fm_cancel.load() || fwrite(buf.data(), 1, n, out) != n) { ok = false; break; }
-            m_fm_done_bytes.fetch_add(n);
-        }
-        fclose(in);
-        fclose(out);
-        if (!ok) remove(dst.c_str());   // no half files left behind
-        return ok;
-    }
-    bool Menu::FmDeleteTree(const std::string &p) {
-        if (m_fm_cancel.load()) return false;
-        if (IsDir(p)) {
-            if (DIR *d = opendir(p.c_str())) {
-                std::vector<std::string> kids;
-                while (struct dirent *e = readdir(d))
-                    if (strcmp(e->d_name, ".") && strcmp(e->d_name, ".."))
-                        kids.push_back(Join(p, e->d_name));
-                closedir(d);
-                for (const auto &k : kids) if (!FmDeleteTree(k)) return false;
-            }
-            return rmdir(p.c_str()) == 0;
-        }
-        struct stat st {};
-        if (stat(p.c_str(), &st) == 0) m_fm_done_bytes.fetch_add((u64)st.st_size);
-        return remove(p.c_str()) == 0;
-    }
     void Menu::FmWorkerTrampoline(void *self) {
         Menu *m = static_cast<Menu *>(self);
-        bool ok = true;
-        m->m_fm_total_bytes.store(TreeBytes(m->m_fm_src));
-        switch (m->m_fm_op) {
-            case FmOp::Copy:
-                ok = m->FmCopyTree(m->m_fm_src, m->m_fm_dst);
-                break;
-            case FmOp::Move:
-                // Same card, so a rename is instant; only fall back to copying
-                // (then deleting) if the file system refuses it.
-                if (::rename(m->m_fm_src.c_str(), m->m_fm_dst.c_str()) != 0) {
-                    ok = m->FmCopyTree(m->m_fm_src, m->m_fm_dst) && m->FmDeleteTree(m->m_fm_src);
-                }
-                break;
-            case FmOp::Delete:
-                ok = m->FmDeleteTree(m->m_fm_src);
-                break;
-            default: break;
-        }
-        m->m_fm_ok = ok;
+        m->m_fm_ok = m->m_fm_job.Run(m->m_fm_op, m->m_fm_src, m->m_fm_dst);
         m->m_fm_done.store(true, std::memory_order_release);
     }
     void Menu::FmStart(FmOp op, const std::string &src, const std::string &dst) {
         if (m_fm_running) return;
         m_fm_op = op; m_fm_src = src; m_fm_dst = dst;
-        m_fm_done_bytes.store(0); m_fm_total_bytes.store(0);
-        m_fm_cancel.store(false); m_fm_done.store(false);
+        m_fm_job.Reset();
+        m_fm_done.store(false);
         if (R_SUCCEEDED(threadCreate(&m_fm_thread, &Menu::FmWorkerTrampoline, this,
                                      nullptr, 0x10000, 0x3B, -2))) {
             threadStart(&m_fm_thread);
@@ -299,11 +206,13 @@ namespace sl::menu::ui {
         threadWaitForExit(&m_fm_thread);
         threadClose(&m_fm_thread);
         m_fm_running = false;
-        if (m_fm_cancel.load())  SetStatus("Cancelled");
-        else if (!m_fm_ok)       SetStatus("Something went wrong - nothing was lost");
-        else                     SetStatus("Done");
+        if (m_fm_job.Cancelled()) SetStatus("Cancelled");
+        else if (!m_fm_ok)        SetStatus(m_fm_op == FmOp::Delete ? "Could not delete all of it"
+                                                                    : "Something went wrong - nothing was lost");
+        else                      SetStatus("Done");
         if (m_fm_op == FmOp::Move && m_fm_ok) m_fm_clip.clear();
-        FmGo(m_fm_path, BaseName(m_fm_dst.empty() ? m_fm_src : m_fm_dst));
+        if (m_fm_op == FmOp::Delete) FmScan();   // the cursor stays where the entry was
+        else                         FmGo(m_fm_path, BaseName(m_fm_dst));
     }
 
     // ---- actions ----------------------------------------------------------------
@@ -349,16 +258,17 @@ namespace sl::menu::ui {
                 if (!Exists(m_fm_clip)) { m_fm_clip.clear(); SetStatus("That is gone"); break; }
                 // A folder cannot go inside itself.
                 const std::string src = m_fm_clip;
-                if (m_fm_path == src || m_fm_path.compare(0, src.size() + 1, src + "/") == 0) {
+                if (IsDir(src) && FileJob::Inside(m_fm_path, src)) {
                     SetStatus("A folder cannot go inside itself");
                     break;
                 }
                 if (m_fm_clip_cut && Parent(src) == m_fm_path) { m_fm_clip.clear(); break; }
                 FmStart(m_fm_clip_cut ? FmOp::Move : FmOp::Copy, src,
-                        FreeName(m_fm_path, BaseName(src)));
+                        FileJob::FreeName(m_fm_path, BaseName(src), IsDir(src)));
                 break;
             }
             case FmAction::Rename:
+                m_fm_target  = sel;
                 m_kb_purpose = sl::smi::Kb_FileRename;
                 m_kb_text = m_fm_list[m_fm_cursor].name;
                 m_kb_row = m_kb_col = 0; m_kb_upper = false;
@@ -371,6 +281,7 @@ namespace sl::menu::ui {
                 m_screen = Screen::Keyboard;
                 break;
             case FmAction::Delete:
+                m_fm_target     = sel;
                 m_dialog        = Dialog::ConfirmDelete;
                 m_dialog_cursor = 1;   // "No" first
                 m_dialog_title  = T("Delete this?");
@@ -384,7 +295,7 @@ namespace sl::menu::ui {
         m_screen = Screen::Files;
         if (text.empty() || text.find('/') != std::string::npos) { SetStatus("Not a valid name"); return; }
         if (is_rename) {
-            const std::string from = Join(m_fm_path, m_fm_list[m_fm_cursor].name);
+            const std::string from = m_fm_target;
             const std::string to   = Join(m_fm_path, text);
             if (Exists(to))                               SetStatus("That name is taken");
             else if (::rename(from.c_str(), to.c_str()) == 0) { SetStatus("Renamed"); FmGo(m_fm_path, text); }
@@ -396,19 +307,21 @@ namespace sl::menu::ui {
             else                                   SetStatus("Could not create the folder");
         }
     }
+    // The entry the question named, not whatever the cursor is on by now: files
+    // can come and go over USB while it is up.
     void Menu::FmConfirmDelete() {
-        if (m_fm_cursor < 0 || m_fm_cursor >= (int)m_fm_list.size()) return;
-        FmStart(FmOp::Delete, Join(m_fm_path, m_fm_list[m_fm_cursor].name), std::string());
+        if (!m_fm_target.empty()) FmStart(FmOp::Delete, m_fm_target, std::string());
+        m_fm_target.clear();
     }
 
     // ---- input ------------------------------------------------------------------
-    Menu::Action Menu::OnButtonFiles(Btn b) {
+    Menu::Action Menu::OnButtonFiles(Btn b, u64 &out_app_id) {
         if (m_fm_view) {                                 // picture on screen
             if (b == Btn::B || b == Btn::A) { m_gfx->FreeImage(m_fm_view); m_fm_view = nullptr; }
             return Action::None;
         }
         if (m_fm_running) {                              // only cancel while busy
-            if (b == Btn::B) m_fm_cancel.store(true);
+            if (b == Btn::B) m_fm_job.Cancel();
             return Action::None;
         }
         if (m_fm_menu_open) {
@@ -458,9 +371,7 @@ namespace sl::menu::ui {
             if (e.dir) {
                 FmGo(p, std::string());
             } else if (IsNro(e.name)) {
-                m_hb_launch_path = p;
-                m_hb_launch_argv.clear();
-                return m_hb_donor ? Action::LaunchHomebrewApp : Action::LaunchHomebrew;
+                return LaunchNro(p, std::string(), false, false, out_app_id);
             } else if (IsImage(e.name)) {
                 m_fm_view = m_gfx->LoadImage(p.c_str());
                 if (!m_fm_view) SetStatus("Could not open that picture");
@@ -470,20 +381,31 @@ namespace sl::menu::ui {
         }
         return Action::None;
     }
-    void Menu::OnTouchFiles(int x, int y) {
-        (void)x;
-        if (m_fm_view || m_fm_running || m_fm_menu_open) return;
-        if (y < kFmTop || y >= kFmTop + kFmRows * kFmRowH) return;
-        const int i = (int)lroundf(m_fm_scroll) + (y - kFmTop) / kFmRowH;
-        if (i < 0 || i >= (int)m_fm_list.size()) return;
-        if (i == m_fm_cursor) OnButtonFiles(Btn::A);
-        else                  m_fm_cursor = i;
+    int Menu::FmRowAt(int y) const {
+        if (y < kFmTop || y >= kFmTop + kFmRows * kFmRowH) return -1;
+        return (int)lroundf(m_fm_scroll) + (y - kFmTop) / kFmRowH;
     }
 
     // ---- drawing ------------------------------------------------------------------
+    namespace {
+        const char *FmIcon(bool dir, const std::string &name) {   // Entropy's, by what the file is
+            if (dir) return "folder";
+            std::string e = name.substr(std::min(name.size(), name.find_last_of('.') + 1));
+            for (char &c : e) c = (char)tolower((unsigned char)c);
+            auto in = [&](std::initializer_list<const char *> l) {
+                return std::any_of(l.begin(), l.end(), [&](const char *x) { return e == x; });
+            };
+            return in({ "nro", "ovl" }) ? "cube" : in({ "nsp", "nsz", "xci", "xcz", "nca" }) ? "gamepad"
+                 : in({ "jpg", "jpeg", "png", "bmp", "gif", "webp" }) ? "image" : in({ "mp4", "mkv", "webm" }) ? "film"
+                 : in({ "mp3", "ogg", "flac", "wav", "opus" }) ? "music" : in({ "zip", "7z", "rar", "gz", "xz" }) ? "archive"
+                 : in({ "bin", "kip", "elf", "nso" }) ? "package" : in({ "lua", "json", "ini", "toml" }) ? "code" : "document";
+        }
+    }
     void Menu::DrawFiles() {
         const Theme &t = m_theme.Current();
         const int W = gfx::Gfx::Width, H = gfx::Gfx::Height;
+        const bool ent = EntropyUi();      // inside its window, a line a file
+        const int edge = ent ? 60 : 40;
         FmPoll();
 
         if (m_fm_view) {
@@ -495,21 +417,26 @@ namespace sl::menu::ui {
 
         DrawTopBar(m_fm_art ? "Choose a picture" : m_fm_pick ? "Send a file" : "Files");
         // Where we are, trimmed from the left so the end of a long path shows.
-        {
+        if (!ent) LkSub(m_fm_path, true);
+        else {
             std::string shown = m_fm_path;
-            const int maxw = W - 80;
+            const int maxw = W - 2 * edge;
             while (shown.size() > 8 && m_gfx->TextWidth(FontSize::Small, shown.c_str()) > maxw)
                 shown = "..." + shown.substr(4);
-            m_gfx->Text(FontSize::Small, 40, 80, t.dim, shown.c_str());
+            m_gfx->Text(FontSize::Small, edge, 90, t.dim, shown.c_str());
         }
+        int left, right_x;
+        LkSpan(left, right_x);
 
         const int n = (int)m_fm_list.size();
         if (n == 0)
-            m_gfx->TextCentered(FontSize::Normal, W / 2, 320, t.dim, T("This folder is empty"));
+            LkNotice(T("This folder is empty"));
+        else
+            LkSheet({ left - 8, kFmTop - 8, right_x - left + 16, std::min(n, kFmRows) * kFmRowH + 12 });
 
         const float top = (float)std::clamp(m_fm_cursor - kFmRows / 2, 0, std::max(0, n - kFmRows));
         m_fm_scroll += (top - m_fm_scroll) * 0.30f;
-        if (std::abs(top - m_fm_scroll) < 0.01f) m_fm_scroll = top;
+        if (ent || std::abs(top - m_fm_scroll) < 0.01f) m_fm_scroll = top;
 
         static SDL_Texture *folder = nullptr;
         static bool folder_tried = false;
@@ -517,21 +444,23 @@ namespace sl::menu::ui {
 
         const int first = std::max(0, (int)m_fm_scroll - 1);
         const int last  = std::min(n - 1, (int)m_fm_scroll + kFmRows + 1);
-        const int lh = m_gfx->LineHeight(FontSize::Normal);
         for (int i = first; i <= last; i++) {
             const int y = kFmTop + (int)(((float)i - m_fm_scroll) * kFmRowH);
             if (y < kFmTop - kFmRowH / 2 || y > kFmTop + (kFmRows - 1) * kFmRowH + kFmRowH / 2) continue;
             FmEntry &e = m_fm_list[i];
             const bool sel = (i == m_fm_cursor);
-            if (sel) m_gfx->FillRect(28, y, W - 56, kFmRowH - 4, WithAlpha(t.accent, 44));
+            const SDL_Rect row{ left, y, right_x - left, kFmRowH - 4 };
+            if (!ent) { if (sel) LkPick(row); else LkPlate(row); }
 
             // Icon: the folder picture, or a page with the file's extension.
-            const int ix = 44, iy = y + 5, is = kFmRowH - 14;
-            if (e.dir) {
+            const int ix = left + 16, iy = y + 5, is = kFmRowH - 14;
+            if (ent) {
+                // drawn with its row, below
+            } else if (e.dir) {
                 if (folder) m_gfx->DrawImage(folder, ix - 2, iy + 2, is + 4, (is + 4) * 100 / 128, 255);
                 else        m_gfx->FillRect(ix, iy + 4, is, is - 8, SDL_Color{ 240, 190, 30, 255 });
             } else {
-                m_gfx->FillRect(ix + 4, iy, is - 8, is, WithAlpha(t.fg, 200));
+                m_gfx->FillRect(ix + 4, iy, is - 8, is, WithAlpha(LkInk(sel), 200));
                 m_gfx->FillTriangle(ix + is - 12, iy, ix + is - 4, iy + 8, ix + is - 12, iy + 8,
                                     WithAlpha(t.bg_bottom, 255));
             }
@@ -545,53 +474,61 @@ namespace sl::menu::ui {
                 }
                 right = HumanSize((u64)e.size);
             }
-            const int rw = right.empty() ? 0 : m_gfx->TextWidth(FontSize::Small, right.c_str());
             const bool clipped = (!m_fm_clip.empty() && Join(m_fm_path, e.name) == m_fm_clip);
-            m_gfx->Text(FontSize::Normal, ix + is + 18, y + (kFmRowH - 4 - lh) / 2,
-                        WithAlpha(clipped ? t.accent : (sel ? t.title : t.fg), 255),
-                        Ellipsize(e.name, W - 56 - (ix + is + 18) - rw - 40, FontSize::Normal).c_str());
-            if (!right.empty())
-                m_gfx->Text(FontSize::Small, W - 48 - rw,
-                            y + (kFmRowH - 4 - m_gfx->LineHeight(FontSize::Small)) / 2, t.dim, right.c_str());
+            if (ent) {
+                if (i < (int)top + kFmRows)
+                    EntLine({ 50, y, W - 100, kFmRowH }, e.name, right, sel, FmIcon(e.dir, e.name), nullptr, clipped);
+                continue;
+            }
+            RowMark mk;
+            mk.hot = clipped;
+            LkWords({ ix + is + 18, y, right_x - 18 - (ix + is + 18), kFmRowH - 4 }, e.name, right, sel, 255, mk);
         }
 
         // What is on the clipboard, above the hints.
         if (!m_fm_clip.empty()) {
             const std::string c = std::string(m_fm_clip_cut ? T("Moving") : T("Copying")) + ": " + BaseName(m_fm_clip);
-            m_gfx->Text(FontSize::Small, 40, kHintY - 50, t.accent,
-                        Ellipsize(c, W - 80, FontSize::Small).c_str());
+            m_gfx->Text(FontSize::Small, ent ? edge : left, 612, t.accent,
+                        Ellipsize(c, W - 2 * edge, FontSize::Small).c_str());
         }
 
         // X menu.
         if (m_fm_menu_open) {
-            const auto acts = FmActions();
-            const int pw = 320, ph = (int)acts.size() * 46 + 20, px = W - pw - 60, py = 140;
-            m_gfx->FillRect(px, py, pw, ph, WithAlpha(t.bg_bottom, 245));
-            m_gfx->FillRect(px, py, pw, 3, t.accent);
-            for (int i = 0; i < (int)acts.size(); i++) {
-                const int ry = py + 10 + i * 46;
-                if (i == m_fm_menu_cursor) m_gfx->FillRect(px + 8, ry, pw - 16, 42, WithAlpha(t.accent, 50));
-                m_gfx->Text(FontSize::Normal, px + 24, ry + (42 - lh) / 2,
-                            i == m_fm_menu_cursor ? t.title : t.fg, T(FmActionName(acts[i])));
-            }
+            // The layout's own options, with the file's actions for a moment.
+            std::vector<OptionEntry> mine;
+            for (FmAction act : FmActions()) mine.push_back({ T(FmActionName(act)), 0 });
+            int cur = std::clamp(m_fm_menu_cursor, 0, std::max(0, (int)mine.size() - 1));
+            std::swap(m_options, mine);
+            std::swap(m_options_cursor, cur);
+            m_options_name = T("Actions");
+            DrawOptions();
+            m_options_name = nullptr;
+            std::swap(m_options, mine);
+            std::swap(m_options_cursor, cur);
         }
 
         // Copy / move / delete in progress.
         if (m_fm_running) {
+            if (ent) {
+                const u64 all = m_fm_job.Total(), got = m_fm_job.Done();
+                DrawEntropyProgress(m_fm_op == FmOp::Delete ? T("Deleting") : m_fm_op == FmOp::Move ? T("Moving") : T("Copying"),
+                                    BaseName(m_fm_src), HumanSize(got) + " / " + HumanSize(all),
+                                    all ? (float)got / (float)all : -1.0f, true, false);
+                DrawHint({ {{"b"}, "Cancel"} });
+                return;
+            }
             const int pw = 620, ph = 150, px = (W - pw) / 2, py = (H - ph) / 2;
             m_gfx->FillRect(0, 0, W, H, SDL_Color{ 0, 0, 0, 140 });
-            m_gfx->FillRect(px, py, pw, ph, WithAlpha(t.bg_bottom, 250));
-            m_gfx->FillRect(px, py, pw, 3, t.accent);
+            LkBox({ px, py, pw, ph });
             const char *what = m_fm_op == FmOp::Delete ? T("Deleting") :
                                m_fm_op == FmOp::Move   ? T("Moving")   : T("Copying");
-            m_gfx->Text(FontSize::Normal, px + 24, py + 22, t.title,
+            m_gfx->Text(FontSize::Normal, px + 24, py + 22, LkBoxInk(false),
                         Ellipsize(std::string(what) + " " + BaseName(m_fm_src), pw - 48, FontSize::Normal).c_str());
-            const u64 total = m_fm_total_bytes.load(), done = m_fm_done_bytes.load();
+            const u64 total = m_fm_job.Total(), done = m_fm_job.Done();
             const float f = total ? std::min(1.0f, (float)done / (float)total) : 0.0f;
-            m_gfx->FillRect(px + 24, py + 80, pw - 48, 8, WithAlpha(t.dim, 70));
-            m_gfx->FillRect(px + 24, py + 80, (int)((pw - 48) * f), 8, t.accent);
+            LkBar({ px + 24, py + 80, pw - 48, 8 }, f, true);
             const std::string prog = HumanSize(done) + " / " + HumanSize(total);
-            m_gfx->Text(FontSize::Small, px + 24, py + 100, t.dim, prog.c_str());
+            m_gfx->Text(FontSize::Small, px + 24, py + 100, LkBoxInk(true), prog.c_str());
             DrawHint({ {{"b"}, "Cancel"} });
             return;
         }
@@ -633,8 +570,10 @@ namespace sl::menu::ui {
         if (changes != m_usb_changes) {
             m_usb_changes = changes;
             m_usb_dirty = true;
-            if (m_screen == Screen::Files) FmScan();
+            m_fm_stale = true;
         }
+        // Not under an open menu or question, which are about an entry of it.
+        if (m_fm_stale && m_screen == Screen::Files && !PopupOpen()) { m_fm_stale = false; FmRescan(); }
         if (m_usb_dirty && !moving && now - m_usb_active_tick > freq * 3 / 2) {
             m_usb_dirty = false;
             RefreshAfterUsb();
@@ -646,6 +585,7 @@ namespace sl::menu::ui {
         // Homebrew and launcher shortcuts: rescanned in the background, and
         // only if they had been scanned at all (XMB or the browser asked).
         if (m_hb_scanned && !m_hb_scan_running) { m_hb_scanned = false; StartHbScan(); }
+        RefreshVita();
 
         m_music.Rescan();
 
@@ -719,8 +659,8 @@ namespace sl::menu::ui {
         const int pw = 380, ph = 76, px = gfx::Gfx::Width - 40 - pw;
         const int py = m_ui_mode == UiMode::XMB
                      ? kXmbTitleTop + 10 + m_gfx->LineHeight(FontSize::Small) + 14 : 52;
-        m_gfx->FillRect(px, py, pw, ph, WithAlpha(t.bg_bottom, (Uint8)(235 * a)));
-        m_gfx->FillRect(px, py, pw, 3, WithAlpha(t.accent, A));
+        LkBox({ px, py, pw, ph }, A);
+        const auto ink = [&](bool soft) { const SDL_Color c = LkBoxInk(soft); return WithAlpha(c, (Uint8)(c.a * a)); };
         const int tx = px + 16, lh = m_gfx->LineHeight(FontSize::Small);
 
         std::string l1, l2, rate;
@@ -750,25 +690,23 @@ namespace sl::menu::ui {
         // The rate sits at the right end of the first line; the name gives way.
         const int rw = rate.empty() ? 0 : m_gfx->TextWidth(FontSize::Small, rate.c_str()) + 16;
         if (rw) m_gfx->Text(FontSize::Small, px + pw - 16 - (rw - 16), py + 12,
-                            WithAlpha(t.accent, A), rate.c_str());
-        m_gfx->Text(FontSize::Small, tx, py + 12, WithAlpha(t.fg, A),
+                            MenuLook() == Look::Grid ? ink(false) : WithAlpha(t.accent, A), rate.c_str());
+        m_gfx->Text(FontSize::Small, tx, py + 12, ink(false),
                     Ellipsize(l1, pw - 32 - rw, FontSize::Small).c_str());
-        m_gfx->Text(FontSize::Small, tx, py + 14 + lh, WithAlpha(t.dim, A),
+        m_gfx->Text(FontSize::Small, tx, py + 14 + lh, ink(true),
                     Ellipsize(l2, pw - 32, FontSize::Small).c_str());
 
         // Progress under the text: real when the size is known, a sliding
         // block when it is not (files over 4 GB, deletes).
         if (!show_file || !moving) return;
         const int bx = tx, by = py + ph - 10, bw = pw - 32;
-        m_gfx->FillRect(bx, by, bw, 3, WithAlpha(t.dim, (Uint8)(60 * a)));
-        if (m_usb.total > 0) {
-            m_gfx->FillRect(bx, by, (int)(bw * std::min(1.0, (double)m_usb.done / m_usb.total)), 3,
-                            WithAlpha(t.accent, A));
-        } else {
+        if (m_usb.total > 0) LkBar({ bx, by, bw, 3 }, (float)std::min(1.0, (double)m_usb.done / m_usb.total), true, A);
+        else {
+            LkBar({ bx, by, bw, 3 }, 0.0f, true, A);
             const float phs = fmodf((float)now / freq * 0.8f, 1.0f);
             const int seg = bw / 4, sx = bx + (int)((bw + seg) * phs) - seg;
             const int x0 = std::max(bx, sx), x1 = std::min(bx + bw, sx + seg);
-            if (x1 > x0) m_gfx->FillRect(x0, by, x1 - x0, 3, WithAlpha(t.accent, A));
+            if (x1 > x0) m_gfx->FillRect(x0, by, x1 - x0, 3, MenuLook() == Look::Grid ? ink(false) : WithAlpha(t.accent, A));
         }
     }
 } // namespace sl::menu::ui

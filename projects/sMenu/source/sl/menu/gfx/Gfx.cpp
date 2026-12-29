@@ -278,6 +278,7 @@ void main() {
         for (auto &f : m_altFonts) { if (f) m_fontRetired.push_back(f); f = nullptr; }
         m_altPath.clear();
         m_altLoaded = false;
+        m_ownGlyph.clear();     // keyed by font: a new one can land at a closed one's address
     }
 
     // Opened lazily per size; see the note on Font() in the header. Only one
@@ -299,6 +300,10 @@ void main() {
     }
 
     TTF_Font *Gfx::Font(FontSize s) {
+        // Sizes a pixel font has a drawing for, near the slots' own.
+        static constexpr int kLayoutPt[] = { 20, 24, 28, 32 };
+        if (m_layoutFont && !m_useDefault)
+            if (TTF_Font *f = Face(m_layoutFont, (m_layoutPts ? m_layoutPts : kLayoutPt)[(int)s])) return f;
         if (m_useDefault || !m_altLoaded) return m_sysFonts[(int)s];
         const int i = (int)s;
         if (!m_altFonts[i] && !m_altPath.empty()) {
@@ -329,7 +334,7 @@ void main() {
         ReapTextures();   // closes the fonts FreeAltFonts retired
         for (auto &kv : m_downText) SDL_DestroyTexture(kv.second);
         m_downText.clear();
-        for (auto &kv : m_faces) if (kv.second) TTF_CloseFont(kv.second);
+        for (FaceAt &a : m_faces) if (a.font) TTF_CloseFont(a.font);
         m_faces.clear();
         for (TTF_Font *f : m_faceFallbacks) TTF_CloseFont(f);
         m_faceFallbacks.clear();
@@ -547,8 +552,14 @@ void main() {
         if (n >= 3) SDL_RenderGeometry(m_renderer, tex, v, n, nullptr, 0);   // tex may be null: vertex colours only
     }
 
+    void Gfx::Clip(const SDL_Rect *r) {
+        FxClose();   // an open GPU pass must end before SDL draws again
+        SDL_SetRenderClipRect(m_renderer, r);
+        m_clipped = r != nullptr;
+    }
+
     void Gfx::GradientV(SDL_Color top, SDL_Color bottom) {
-        if (FxBegin(FxProgram(kGradVs, kGradFs))) {
+        if (!m_clipped && FxBegin(FxProgram(kGradVs, kGradFs))) {
             FxSet("uTop", top);
             FxSet("uBot", bottom);
             FxStrip(2);
@@ -723,9 +734,7 @@ void main() {
 
     TTF_Font *Gfx::Face(const char *path, int pt) {
         if (!path || pt <= 0) return nullptr;
-        std::string key = std::string(path) + "@" + std::to_string(pt);
-        auto it = m_faces.find(key);
-        if (it != m_faces.end()) return it->second;   // a failed open is cached too
+        for (const FaceAt &a : m_faces) if (a.pt == pt && a.path == path) return a.font;   // a failed open is cached too
         // "@sys": the console's own shared font, from memory.
         TTF_Font *f = strcmp(path, "@sys") == 0
             ? (m_plFontAddr ? TTF_OpenFontIO(SDL_IOFromConstMem(m_plFontAddr, m_plFontSize), true, pt * m_ts) : nullptr)
@@ -747,7 +756,7 @@ void main() {
         } else {
             GfxLog("TTF_OpenFont (face)");
         }
-        m_faces.emplace(std::move(key), f);
+        m_faces.push_back({ path, pt, f });
         return f;
     }
 
@@ -782,6 +791,17 @@ void main() {
         SDL_SetTextureColorMod(tex, c.r, c.g, c.b);
         SDL_SetTextureAlphaMod(tex, c.a);
         SDL_RenderTextureRotated(m_renderer, tex, nullptr, &dst, up ? -90.0 : 90.0, nullptr, SDL_FLIP_NONE);   // up: reads bottom to top
+    }
+
+    SDL_Texture *Gfx::TextBlock(FontSize s, const char *text, int w) {
+        TTF_Font *f = Covering(Font(s), text);
+        if (!f || !text || !text[0]) return nullptr;
+        SDL_Surface *surf = TTF_RenderText_Blended_Wrapped(f, text, 0, SDL_Color{ 255, 255, 255, 255 },
+                                                           (int)(w * m_ts));
+        SDL_Texture *tex = surf ? SDL_CreateTextureFromSurface(m_renderer, surf) : nullptr;
+        SDL_DestroySurface(surf);
+        if (tex) SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        return tex;
     }
 
     void Gfx::DrawImageCrop(SDL_Texture *tex, int x, int y, int w, int h, Uint8 alpha) {
@@ -972,6 +992,8 @@ void main() {
         return raw ? ScaleToTexture(raw, raw->w, raw->h) : nullptr;
     }
 
+    SDL_Texture *Gfx::SurfaceImage(SDL_Surface *s) { return s ? ScaleToTexture(s, s->w, s->h) : nullptr; }
+
     SDL_Texture *Gfx::LoadImageTinted(const char *path, SDL_Color tint) {
         SDL_Surface *raw = IMG_Load(path);
         SDL_Surface *s = raw ? ScaleSurface(raw, raw->w, raw->h) : nullptr;
@@ -993,10 +1015,6 @@ void main() {
     SDL_Texture *Gfx::LoadImageScaled(const void *data, size_t len, int w, int h) {
         if (!data || !len) return nullptr;
         return ScaleToTexture(IMG_Load_IO(SDL_IOFromConstMem(data, len), true), w, h);
-    }
-
-    SDL_Surface *Gfx::LoadSurfaceScaled(const char *path, int w, int h) {
-        return ScaleSurface(IMG_Load(path), w, h);
     }
 
     // RGBA32 at w x h. Falls back to the unscaled source when the target
@@ -1552,7 +1570,9 @@ void main() {
             std::vector<std::pair<const char *, GLint_>> loc;   // by literal
         };
         std::vector<FxProg> g_progs;
-        std::vector<std::pair<const char *, int>> g_prog_of;    // vs literal -> index
+        // By both literals: equal ones are one string once linked, and two effects may share a vertex shader.
+        struct ProgOf { const char *vs, *fs; int id; };
+        std::vector<ProgOf> g_prog_of;
         int g_cur = -1;
 
         struct Saved { GLint_ prog, buf, attr0, bs, bd, bsa, bda, unit, tex; bool blend; } g_saved;
@@ -1636,7 +1656,7 @@ void main() {
 
     int Gfx::FxProgram(const char *vs, const char *fs) {
         if (!ShaderFxInit()) return -1;
-        for (auto &kv : g_prog_of) if (kv.first == vs) return kv.second;
+        for (const ProgOf &k : g_prog_of) if (k.vs == vs && k.fs == fs) return k.id;
 
         int id = -1;   // a failure is cached too, so it is not retried per frame
         GLuint_ v = Compile(GL_VERTEX_SHADER_, kVsPrelude, vs);
@@ -1653,7 +1673,7 @@ void main() {
         }
         if (v) g_gl.DeleteShader(v);
         if (f) g_gl.DeleteShader(f);
-        g_prog_of.push_back({ vs, id });
+        g_prog_of.push_back({ vs, fs, id });
         return id;
     }
 
@@ -1840,7 +1860,8 @@ void main() {
         SDL_GPUBuffer *g_vbuf = nullptr;
         SDL_GPUSampler *g_sampler = nullptr;
         std::vector<VkProg> g_progs;
-        std::vector<std::pair<const char *, int>> g_prog_of;   // vs literal -> index
+        struct ProgOf { const char *vs, *fs; int id; };   // both: equal literals are one string once linked
+        std::vector<ProgOf> g_prog_of;
         int g_cur = -1;
 
         SDL_GPUCommandBuffer *g_cmd = nullptr;
@@ -1988,7 +2009,7 @@ void main() {
 
     int Gfx::FxProgram(const char *vs, const char *fs) {
         if (!ShaderFxInit()) return -1;
-        for (auto &kv : g_prog_of) if (kv.first == vs) return kv.second;
+        for (const ProgOf &k : g_prog_of) if (k.vs == vs && k.fs == fs) return k.id;
         int id = -1;   // a failure is cached too, so it is not retried per frame
         const fxspv::Program *src = Find(vs, fs);
         if (src && src->vs) {
@@ -2000,7 +2021,7 @@ void main() {
             if (p.vs && p.fs) { g_progs.push_back(std::move(p)); id = (int)g_progs.size() - 1; }
             else GfxLog("fx shader");
         }
-        g_prog_of.push_back({ vs, id });
+        g_prog_of.push_back({ vs, fs, id });
         return id;
     }
 
@@ -2127,7 +2148,7 @@ void main() {
             SDL_RenderTexture(m_renderer, chain[i + 1], nullptr, nullptr);
         }
 
-        SDL_SetRenderTarget(m_renderer, prev_target);
+        PopTarget(prev_target);
         SDL_SetTextureBlendMode(src, src_mode);
 
         for (size_t i = 2; i < chain.size(); i++) SDL_DestroyTexture(chain[i]);
@@ -2136,20 +2157,27 @@ void main() {
         return chain[1];
     }
 
-    SDL_Texture *Gfx::Mosaic(SDL_Texture *const *src, int n, int size, SDL_Color plate) {
+    SDL_Texture *Gfx::Mosaic(SDL_Texture *const *src, int n, int size, SDL_Color plate,
+                             const float *aspect) {
+        // The part of a cell a picture covers without being stretched.
+        auto fit = [&](int i, SDL_FRect d) {
+            const float a = aspect ? aspect[i] : 1.0f;
+            if (a <= 0.0f || a == 1.0f) return d;
+            const float w = a < 1.0f ? d.w * a : d.w, h = a > 1.0f ? d.h / a : d.h;
+            return SDL_FRect{ d.x + (d.w - w) / 2, d.y + (d.h - h) / 2, w, h };
+        };
         FxClose();
         SDL_Texture *t = SDL_CreateTexture(m_renderer, SDL_PIXELFORMAT_RGBA32,
                                            SDL_TEXTUREACCESS_TARGET, size, size);
         if (!t) return nullptr;
-        SDL_Texture *prev = SDL_GetRenderTarget(m_renderer);
-        SDL_SetRenderTarget(m_renderer, t);
+        SDL_Texture *prev = PushTarget(t);
         SDL_SetRenderDrawBlendMode(m_renderer, SDL_BLENDMODE_NONE);
         SDL_SetRenderDrawColor(m_renderer, plate.r, plate.g, plate.b, 255);
         SDL_RenderClear(m_renderer);
         const float pad = size * 0.07f, gap = size * 0.035f;
         const float cell = (size - 2 * pad - gap) / 2;
         if (n == 1) {
-            const SDL_FRect d{ pad, pad, size - 2 * pad, size - 2 * pad };
+            const SDL_FRect d = fit(0, { pad, pad, size - 2 * pad, size - 2 * pad });
             SDL_RenderTexture(m_renderer, src[0], nullptr, &d);
         } else {
             // Empty cells stay as darker wells, so a two-game folder still
@@ -2157,14 +2185,14 @@ void main() {
             SDL_SetRenderDrawColor(m_renderer, plate.r * 3 / 4, plate.g * 3 / 4,
                                    plate.b * 3 / 4, 255);
             for (int i = 0; i < 4; i++) {
-                const SDL_FRect d{ pad + (i % 2) * (cell + gap), pad + (i / 2) * (cell + gap),
-                                   cell, cell };
-                if (i < n && src[i]) SDL_RenderTexture(m_renderer, src[i], nullptr, &d);
-                else                 SDL_RenderFillRect(m_renderer, &d);
+                SDL_FRect d{ pad + (i % 2) * (cell + gap), pad + (i / 2) * (cell + gap), cell, cell };
+                if (i >= n || !src[i]) { SDL_RenderFillRect(m_renderer, &d); continue; }
+                d = fit(i, d);
+                SDL_RenderTexture(m_renderer, src[i], nullptr, &d);
             }
         }
         SDL_SetRenderDrawBlendMode(m_renderer, SDL_BLENDMODE_BLEND);
-        SDL_SetRenderTarget(m_renderer, prev);
+        PopTarget(prev);
         SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
         return t;
     }
@@ -2252,6 +2280,11 @@ void main() {
     }
     bool Gfx::Card(SDL_Texture *tex, float x, float y, float w, float h,
                    const CardStyle &st, Uint8 alpha) {
+        if (m_square && (st.radius > 0.0f || st.shadow > 0.0f)) {
+            CardStyle flat = st;
+            flat.radius = flat.shadow = 0.0f;
+            return Card(tex, x, y, w, h, flat, alpha);
+        }
         if (g_card_prog == -2) g_card_prog = FxProgram(kCardVs, kCardFs);
         const int prog = g_card_prog;
         if (w <= 0.0f || h <= 0.0f || prog < 0) return false;
@@ -2304,6 +2337,11 @@ void main() {
     }
     bool Gfx::Card(SDL_Texture *tex, float x, float y, float w, float h,
                    const CardStyle &st, Uint8 alpha) {
+        if (m_square && (st.radius > 0.0f || st.shadow > 0.0f)) {
+            CardStyle flat = st;
+            flat.radius = flat.shadow = 0.0f;
+            return Card(tex, x, y, w, h, flat, alpha);
+        }
         if (w <= 0.0f || h <= 0.0f || !CardsOk()) return false;
         if (!st.reflect) Record(x, y, w, h, tex ? (u64)(uintptr_t)tex : (u64)(x * 7919 + y), true);
         FxClose();
@@ -2559,12 +2597,11 @@ void main() {
                                              SDL_TEXTUREACCESS_TARGET, w, h);
         if (!dst) return full;
         SDL_SetTextureBlendMode(dst, SDL_BLENDMODE_BLEND);
-        SDL_Texture *prev = SDL_GetRenderTarget(m_renderer);
-        SDL_SetRenderTarget(m_renderer, dst);
+        SDL_Texture *prev = PushTarget(dst);
         SDL_SetRenderDrawColor(m_renderer, 0, 0, 0, 0);
         SDL_RenderClear(m_renderer);
         SDL_RenderTexture(m_renderer, full, nullptr, nullptr);
-        SDL_SetRenderTarget(m_renderer, prev);
+        PopTarget(prev);
         SDL_DestroyTexture(full);
         return dst;
     }
@@ -2625,6 +2662,35 @@ void main() {
         SDL_SetTextureAlphaMod(tex, 255); // don't leak the mod to other blits
     }
 
+    SDL_Texture *Gfx::PushTarget(SDL_Texture *t) {
+        FxClose();
+        SDL_Texture *prev = SDL_GetRenderTarget(m_renderer);
+        SDL_SetRenderTarget(m_renderer, t);
+        SettleTarget();
+        return prev;
+    }
+    void Gfx::PopTarget(SDL_Texture *prev) {
+        FxClose();
+        SDL_SetRenderTarget(m_renderer, prev);
+        SettleTarget();
+    }
+    // SDL sets the viewport for a target lazily, at its next draw; the GPU
+    // passes draw straight past SDL and would still have the other target's (a
+    // folder face made in the middle of a frame left the rest of Flow drawn in
+    // a corner). An invisible point makes SDL put it right, now.
+    void Gfx::SettleTarget() {
+        Uint8 r, g, b, a;
+        SDL_BlendMode bm;
+        SDL_GetRenderDrawColor(m_renderer, &r, &g, &b, &a);
+        SDL_GetRenderDrawBlendMode(m_renderer, &bm);
+        SDL_SetRenderDrawBlendMode(m_renderer, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(m_renderer, 0, 0, 0, 0);
+        SDL_RenderPoint(m_renderer, -4.0f, -4.0f);
+        SDL_SetRenderDrawColor(m_renderer, r, g, b, a);
+        SDL_SetRenderDrawBlendMode(m_renderer, bm);
+        SDL_FlushRenderer(m_renderer);
+    }
+
     // ---- layout explosion capture -----------------------------------------
     namespace { constexpr int kAtlasW = 2048, kAtlasH = 1024; }
 
@@ -2635,8 +2701,7 @@ void main() {
                                        SDL_TEXTUREACCESS_TARGET, Width, Height);
             if (!m_page) return false;
         }
-        m_cap_prev = SDL_GetRenderTarget(m_renderer);
-        SDL_SetRenderTarget(m_renderer, m_page);    // no logical size: 1:1
+        m_cap_prev = PushTarget(m_page);            // no logical size: 1:1
         SDL_SetRenderDrawColor(m_renderer, 0, 0, 0, 0);
         SDL_RenderClear(m_renderer);
         m_drawn.clear();
@@ -2645,8 +2710,7 @@ void main() {
     }
 
     void Gfx::EndCapture() {
-        FxClose();
-        SDL_SetRenderTarget(m_renderer, m_cap_prev);
+        PopTarget(m_cap_prev);
         m_capturing = false;
     }
 
@@ -2681,7 +2745,7 @@ void main() {
         SDL_SetTextureBlendMode(m_page, SDL_BLENDMODE_NONE);    // copy alpha as is
         const SDL_FRect src { x0, y0, w, h }, dst { m_ax, m_ay, w, h };
         SDL_RenderTexture(m_renderer, m_page, &src, &dst);
-        SDL_SetRenderTarget(m_renderer, prev);
+        PopTarget(prev);
         out = dst;
         m_ax += w + 1;
         m_arow = SDL_max(m_arow, h);
@@ -2784,6 +2848,27 @@ void main() {
         SDL_RenderTexture(m_renderer, tex, &src, &dst);
         SDL_SetTextureColorMod(tex, 255, 255, 255);
         SDL_SetTextureAlphaMod(tex, 255);
+    }
+
+    void Gfx::DrawPieces(SDL_Texture *tex, const SDL_Rect *r, int n) {
+        FxClose();
+        if (!tex || !r || n <= 0) return;
+        m_geom.clear();
+        m_geomIdx.clear();
+        for (int i = 0; i < n; i++) {
+            const int b = (int)m_geom.size();
+            const SDL_FRect d = F(r[i]);
+            const float u0 = r[i].x / (float)Width, u1 = (r[i].x + r[i].w) / (float)Width;
+            const float v0 = r[i].y / (float)Height, v1 = (r[i].y + r[i].h) / (float)Height;
+            const SDL_FColor w{ 1, 1, 1, 1 };
+            m_geom.push_back({ { d.x, d.y }, w, { u0, v0 } });
+            m_geom.push_back({ { d.x + d.w, d.y }, w, { u1, v0 } });
+            m_geom.push_back({ { d.x + d.w, d.y + d.h }, w, { u1, v1 } });
+            m_geom.push_back({ { d.x, d.y + d.h }, w, { u0, v1 } });
+            for (int k : { 0, 1, 2, 0, 2, 3 }) m_geomIdx.push_back(b + k);
+        }
+        SDL_SetTextureAlphaMod(tex, 255);
+        SDL_RenderGeometry(m_renderer, tex, m_geom.data(), (int)m_geom.size(), m_geomIdx.data(), (int)m_geomIdx.size());
     }
 
     void Gfx::DrawBand(SDL_Texture *tex, const BandPt *pts, int n, SDL_Color c, Uint8 alpha) {

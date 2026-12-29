@@ -87,8 +87,7 @@ namespace sl::menu::ui {
                 case sl::smi::Kb_ThemeName:
                     if (m_theme.IsCustom((int)m_kb_app) && !m_kb_text.empty()) {
                         Theme &c = m_theme.CustomAt((int)m_kb_app);
-                        strncpy(c.name, m_kb_text.c_str(), sizeof(c.name) - 1);
-                        c.name[sizeof(c.name) - 1] = '\0';
+                        snprintf(c.name, sizeof(c.name), "%s", CutUtf8(m_kb_text, sizeof(c.name) - 1).c_str());
                         m_theme.Save();
                     }
                     SetStatus("Theme renamed");
@@ -131,7 +130,7 @@ namespace sl::menu::ui {
                     // happened to be in the unfiltered list.
                     m_cursor = 0;
                     m_scroll_pos = 0.0f;
-                    m_xmb_col = -1; m_xmb_item = 0; m_xmb_placed = false;
+                    m_xmb_col = -1; m_xmb_item = 0; m_xmb_placed = m_home_placed = false;
                     XmbRebuild();
                     if (m_search.empty())        SetStatus(T("Search cleared"));
                     else if (m_items.empty())    SetStatus(T("No matches"));
@@ -186,7 +185,7 @@ namespace sl::menu::ui {
             }
         };
         auto backspace = [&]() {
-            if (!m_kb_text.empty()) m_kb_text.pop_back();
+            PopChar(m_kb_text);
         };
 
         if (b == Btn::Up)   { m_kb_row = (m_kb_row + 4) % 5; m_kb_col = std::min(m_kb_col, KbRowLen(m_kb_row) - 1); }
@@ -294,10 +293,9 @@ namespace sl::menu::ui {
     void Menu::SaveSysEntries() {
         EnsureUserConfigDir();
         const std::string path = GetUserConfigPath("sysentries.txt");
-        FILE *fp = fopen(path.c_str(), "w");
+        cfg::Writer fp(path);
         if (!fp) return;
         fprintf(fp, "%u\n", (unsigned)m_sys_hidden);
-        fclose(fp);
     }
     Menu::Action Menu::OnButtonSysEntries(Btn b) {
         if (b == Btn::B) { m_screen = Screen::Theming; m_sub_scroll = 0; return Action::None; }
@@ -579,7 +577,7 @@ namespace sl::menu::ui {
         if (m_pick_kind == PickKind::Icon) {
             m_custom_icons.insert(m_pick_id);
             m_icons.Drop(m_pick_id);
-            for (auto &kv : m_folder_art) kv.second.have = 0;   // folder faces too
+            StaleFaces();   // folder faces too
             SetStatus(T("Icon updated"));
             m_screen = BackTarget();
             LeaveCoverPicker();
@@ -618,7 +616,7 @@ namespace sl::menu::ui {
         const int have = m_pick_have.load(std::memory_order_acquire);
         if (have <= 0) return Action::None;          // nothing to move around yet
 
-        const int cols = PickGridOf(m_pick_kind == PickKind::Hero).cols;
+        const int cols = PickGridOf(m_pick_kind == PickKind::Hero, PickLow()).cols;
         const int rows = (have + cols - 1) / cols;
         if (b == Btn::Left)  m_pick_cursor = (m_pick_cursor + have - 1) % have;
         if (b == Btn::Right) m_pick_cursor = (m_pick_cursor + 1) % have;
@@ -663,8 +661,11 @@ namespace sl::menu::ui {
         const int have  = m_pick_have.load(std::memory_order_acquire);
         const int total = m_pick_total.load(std::memory_order_acquire);
 
-        m_gfx->TextCentered(FontSize::Small, W / 2, 96, t.dim,
-                            Ellipsize(m_pick_name, W - 120, FontSize::Small).c_str());
+        // What it is for, and which of how many.
+        char count[48] = "";
+        if (have > 0) snprintf(count, sizeof(count), "%d / %d", m_pick_cursor + 1, total > 0 ? total : have);
+        if (EntropyUi()) EntText(60, 92, t.fg, EntFit(m_pick_name, W - 320));
+        else             LkSub(m_pick_name + (count[0] ? std::string("     ") + count : std::string()));
 
         const char *msg = nullptr;
         switch (st) {
@@ -680,7 +681,7 @@ namespace sl::menu::ui {
             default: break;
         }
         if (have <= 0 && msg) {
-            m_gfx->TextCentered(FontSize::Normal, W / 2, 330, t.fg, msg);
+            LkNotice(msg);
             if (st == PickState::NoKey || st == PickState::BadKey)
                 DrawHint({ {{"a"}, "Enter key"}, {{"b"}, "Back"} });
             else
@@ -693,15 +694,18 @@ namespace sl::menu::ui {
         int budget = 2;
         if ((int)m_pick_tex.size() < have) m_pick_tex.resize(have, nullptr);
 
-        const PickGrid g = PickGridOf(hero);
-        const int top = kPickTop - (int)(m_pick_scroll * (g.h + kPickGapY));
+        const PickGrid g = PickGridOf(hero, PickLow());
+        const int top = PickTop(PickLow()) - (int)(m_pick_scroll * (g.h + kPickGapY));
 
+        LkSheet({ PickCellX(g, 0) - 16, PickTop(PickLow()) - 14, g.cols * g.w + (g.cols - 1) * kPickGapX + 32,
+                  kPickRows * g.h + (kPickRows - 1) * kPickGapY + 28 });
         for (int i = 0; i < have; i++) {
             const int cx = PickCellX(g, i % g.cols);
             const int cy = top + (i / g.cols) * (g.h + kPickGapY);
-            // Only the rows in view: a part row below runs into the hints.
+            // Only the rows in view: a part row below runs into the hints. Under
+            // a finger the next one shows as it comes.
             const int row = i / g.cols - (int)m_pick_scroll;
-            if (row < 0 || row >= kPickRows) continue;
+            if (row < 0 || row >= kPickRows + (m_pick_scroll > (int)m_pick_scroll ? 1 : 0)) continue;
 
             if (!m_pick_tex[i] && budget > 0) {
                 char path[96];
@@ -718,20 +722,11 @@ namespace sl::menu::ui {
             const int iy = cy + (g.h - ch) / 2;
             if (m_pick_tex[i]) m_gfx->DrawImage(m_pick_tex[i], cx, iy, g.w, ch);
             else               m_gfx->FillRect(cx, iy, g.w, ch,
-                                               WithAlpha(t.fg, 26));
-            if (sel) {
-                const SDL_Color a = t.accent;
-                m_gfx->FillRect(cx - 4, iy - 4, g.w + 8, 4, a);
-                m_gfx->FillRect(cx - 4, iy + ch, g.w + 8, 4, a);
-                m_gfx->FillRect(cx - 4, iy - 4, 4, ch + 8, a);
-                m_gfx->FillRect(cx + g.w, iy - 4, 4, ch + 8, a);
-            }
+                                               WithAlpha(LkInk(false), 26));
+            if (sel) LkFrame({ cx, iy, g.w, ch });
         }
 
-        char count[48];
-        snprintf(count, sizeof(count), "%d / %d", m_pick_cursor + 1,
-                 total > 0 ? total : have);
-        m_gfx->TextCentered(FontSize::Small, W / 2, gfx::Gfx::Height - 64, t.dim, count);
+        if (EntropyUi()) EntText(W - 60 - EntWidth(count), 92, t.dim, count);
 
         if (st == PickState::Applying) DrawHint("Downloading...");
         else                           DrawHint({ {{"dpad"}, "Choose"}, {{"a"}, "Use this"}, {{"b"}, "Cancel"} });
@@ -907,28 +902,28 @@ namespace sl::menu::ui {
             }
         m_bt_cursor = std::min(m_bt_cursor, BtRowCount() - 1);
     }
+    std::string Menu::BtDevice::Label() const {
+        if (!name.empty()) return name;
+        char b[24];
+        snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X", addr.address[0], addr.address[1],
+                 addr.address[2], addr.address[3], addr.address[4], addr.address[5]);
+        return b;
+    }
     void Menu::DrawBluetooth() {
         RefreshBluetooth(false);
         DrawTopBar("Bluetooth");
         std::vector<std::string> labels, values;
-        auto nameOf = [](const BtDevice &d) {
-            if (!d.name.empty()) return d.name;
-            char b[24];
-            snprintf(b, sizeof(b), "%02X:%02X:%02X:%02X:%02X:%02X", d.addr.address[0], d.addr.address[1],
-                     d.addr.address[2], d.addr.address[3], d.addr.address[4], d.addr.address[5]);
-            return std::string(b);
-        };
         labels.push_back(T("Bluetooth"));
         values.push_back(!m_bt.ok ? T("Not available") : m_bt.radio ? T("On") : T("Off"));
         labels.push_back(T("Search for audio devices"));
         values.push_back(!m_bt.audio ? T("Needs system update 13.0.0")
                          : m_bt.searching ? T("Searching...") : "");
         for (const auto &d : m_bt.paired) {
-            labels.push_back(nameOf(d));
+            labels.push_back(d.Label());
             values.push_back(d.connected ? T("Connected") : T("Not connected"));
         }
         for (const auto &d : m_bt.found) {
-            labels.push_back(nameOf(d));
+            labels.push_back(d.Label());
             values.push_back(T("Pair"));
         }
         DrawCarousel(labels, values, m_bt_cursor, m_sub_scroll);
@@ -980,7 +975,12 @@ namespace sl::menu::ui {
                 SetStatus(R_FAILED(rc) ? T("Could not connect")
                           : d.connected ? T("Disconnecting...") : T("Connecting..."));
             } else if (b == Btn::X) {
-                if (R_SUCCEEDED(btmsysRemoveAudioDevicePairing(d.addr))) SetStatus(T("Device forgotten"));
+                m_bt_forget     = d.addr;
+                m_dialog_title  = T("Forget this device?");
+                m_dialog_note   = d.Label();
+                m_dialog_cursor = 1;   // "No" first
+                m_dialog        = Dialog::ConfirmForget;
+                return Action::None;
             }
             RefreshBluetooth(true);
             return Action::None;
@@ -1117,9 +1117,7 @@ namespace sl::menu::ui {
     void Menu::DrawPayloads() {
         DrawTopBar("Reboot to payload");
         if (m_payloads.empty()) {
-            const Theme &t = m_theme.Current();
-            m_gfx->TextCentered(FontSize::Normal, gfx::Gfx::Width / 2, 340, t.dim,
-                                T("No payloads found in sdmc:/payloads"));
+            LkNotice(T("No payloads found in sdmc:/payloads"));
             DrawHint({ {{"b"}, "Back"} });
             return;
         }
@@ -1131,7 +1129,7 @@ namespace sl::menu::ui {
     void Menu::DrawRollFrame(const std::vector<const MenuItem *> &pool, int idx, bool settled) {
         const Theme &t = m_theme.Current();
         const int cx = gfx::Gfx::Width / 2;
-        DrawBackground();
+        DrawBackdrop();
 
         m_gfx->TextCentered(FontSize::Small, cx, 120, t.dim,
                             settled ? T("Let's play") : T("Picking something..."));
@@ -1139,6 +1137,7 @@ namespace sl::menu::ui {
         // Icon card.
         const int size = 220, ix = cx - size / 2, iy = 190;
         m_icons.SetScale(gfx::IconCache::GridScale);
+        m_icons.BeginFrame(1);          // this runs its own frames: no one else hands out the budget
         SDL_Texture *tex = pool[idx]->app_id ? m_icons.Get(pool[idx]->app_id) : nullptr;
         if (tex) m_gfx->DrawImage(tex, ix, iy, size, size, 255);
         else     m_gfx->FillRect(ix, iy, size, size, WithAlpha(t.bg_top, 220));
@@ -1232,57 +1231,73 @@ namespace sl::menu::ui {
         m_gfx->FillRect(cx - lw / 2, cy + 40, lw, 2, WithAlpha(t.accent, a));
     }
     Menu::Action Menu::OnButtonAbout(Btn b) {
-        const int maxScroll = std::max(0, kChangelogN - kAboutVisible);
+        const int maxScroll = std::max(0, (int)AboutLines().size() - kAboutVisible);
         if (b == Btn::Down) m_about_scroll = std::min(maxScroll, m_about_scroll + 1);
         if (b == Btn::Up)   m_about_scroll = std::max(0, m_about_scroll - 1);
-        if (b == Btn::B) { m_screen = Screen::Theming; m_sub_scroll = TH_About; }
+        if (b == Btn::B) BackToTheming(TH_About);
         if (b == Btn::A) {
             if (CanOta() && !m_upd_zip.empty() && !m_upd_running) StartOta();
             else CheckUpdatesNow();
         }
         return Action::None;
     }
+    // Measuring every line is too much for each frame, so the result is kept
+    // until the language, the font or the width of a letter changes.
+    const std::vector<Menu::AboutLine> &Menu::AboutLines() {
+        char key[96];
+        snprintf(key, sizeof(key), "%d/%d/%d", m_lang_idx, m_font_applied, m_gfx->TextWidth(FontSize::Small, "slaunch 0123456789"));
+        if (m_about_lines.empty() || m_about_lines_for != key) {
+            m_about_lines_for = key;
+            m_about_lines.clear();
+            for (int i = 0; i < kChangelogN; i++) {
+                const LogLine &l = kChangelog[i];
+                if (l.head) { m_about_lines.push_back({ true, l.text }); continue; }
+                bool first = true;
+                for (std::string &s : WrapText(FontSize::Small, T(l.text), 680)) {
+                    m_about_lines.push_back({ false, first ? s : "   " + s });
+                    first = false;
+                }
+            }
+        }
+        return m_about_lines;
+    }
     void Menu::DrawAbout() {
         const Theme &t = m_theme.Current();
         DrawTopBar("About");
-        const int cx = gfx::Gfx::Width / 2;
+        // From the left, but for the looks that set everything round the middle.
+        const bool mid = LkMiddle(), sheet = MenuLook() == Look::Blades || MenuLook() == Look::NXE;
+        int lx, right;
+        LkSpan(lx, right);
+        if (mid) lx = gfx::Gfx::Width / 2 - 360;
+        else if (MenuLook() == Look::List) lx = kListX;
+        else if (sheet) lx += 20;
+        const int hx = mid ? gfx::Gfx::Width / 2 : lx, align = mid ? 0 : -1;
+        LkSheet({ lx - 20, 110, 780, 520 });
+        const SDL_Color ink = sheet ? LkInk(false) : t.fg;
 
-        m_gfx->TextCentered(FontSize::Large, cx, 92, t.title, "sLaunch");
-
+        TextAligned(FontSize::Large, hx, 116, sheet ? ink : t.title, "sLaunch", align);
         char ver[80];
         snprintf(ver, sizeof(ver), "%s v%s", T("Version"), SL_VERSION);
-        if (m_upd_available) {
-            char up[140];
-            snprintf(up, sizeof(up), "%s  -  %s %s", ver, T("update available:"), m_upd_latest.c_str());
-            m_gfx->TextCentered(FontSize::Small, cx, 158, t.accent, up);
-        } else {
-            char line[140];
-            snprintf(line, sizeof(line), "%s  -  %s", ver,
-                     m_upd_running ? T("checking for updates...") : m_upd_checked ? T("up to date")
+        std::string line = ver;
+        if (m_upd_available) line += std::string("  -  ") + T("update available:") + " " + m_upd_latest;
+        else line += std::string("  -  ") + (m_upd_running ? T("checking for updates...") : m_upd_checked ? T("up to date")
                      : m_check_updates ? T("not checked yet") : T("update check off"));
-            m_gfx->TextCentered(FontSize::Small, cx, 158, t.dim, line);
-        }
-        m_gfx->TextCentered(FontSize::Small, cx, 190, t.dim, "github.com/etonedemid/slaunch");
+        TextAligned(FontSize::Small, hx, 164, m_upd_available ? t.accent : t.dim, line, align);
+        TextAligned(FontSize::Small, hx, 192, t.dim, "github.com/etonedemid/slaunch", align);
 
         // "What's new" changelog (scrollable).
-        const int lx = cx - 360;
         m_gfx->Text(FontSize::Normal, lx, 246, t.accent, T("What's new"));
         m_gfx->FillRect(lx, 284, 720, 2, WithAlpha(t.dim, 90));
-
+        const std::vector<AboutLine> &log = AboutLines();
         for (int i = 0; i < kAboutVisible; i++) {
             const int idx = m_about_scroll + i;
-            if (idx >= kChangelogN) break;
-            const LogLine &l = kChangelog[idx];
+            if (idx >= (int)log.size()) break;
+            const AboutLine &l = log[idx];
             const int y = kAboutTop + i * kAboutRowH;
-            if (l.head) m_gfx->Text(FontSize::Normal, lx, y, t.fg, l.text);   // a version tag
-            else        m_gfx->Text(FontSize::Small, lx + 24, y + 4, t.dim, T(l.text));
+            if (l.head) m_gfx->Text(FontSize::Normal, lx, y, ink, l.text.c_str());   // a version tag
+            else        m_gfx->Text(FontSize::Small, lx + 24, y + 4, t.dim, l.text.c_str());
         }
-
-        // Scroll affordances.
-        if (m_about_scroll > 0)
-            m_gfx->TextCentered(FontSize::Small, cx, kAboutTop - 26, t.dim, "^");
-        if (m_about_scroll + kAboutVisible < kChangelogN)
-            m_gfx->TextCentered(FontSize::Small, cx, kAboutTop + kAboutVisible * kAboutRowH, t.dim, "v");
+        LkScroll(lx + 734, kAboutTop, kAboutVisible * kAboutRowH - 6, (float)m_about_scroll, kAboutVisible, (int)log.size());
 
         DrawHint({ {{"a"}, CanOta() && !m_upd_zip.empty() ? "Update now" : "Check for updates"},
                    {{"up","down"}, "Scroll"}, {{"b"}, "Back"} });
@@ -1324,22 +1339,26 @@ namespace sl::menu::ui {
             m_metro_hdr = false;
             m_metro_cam = kMetroSnap;   // snap, not a slide from where it was
         }
-        // NXE, Blades and Metro in its own colours draw their own backdrop, so
+        // Entropy, NXE, Blades and Metro in its own colours draw their own backdrop, so
         // the theme's wallpaper (a playing video above all) would sit there
         // unused. It opens again on the way back (m_wallpaper_theme = -1).
         const bool ownBackdrop = (m_ui_mode == UiMode::NXE && !m_nxe_themed) || m_ui_mode == UiMode::Blades ||
-                                 (m_ui_mode == UiMode::Metro && !m_metro_themed);
-        if (ownBackdrop) {
-            m_video_player.Close();
-            drop(m_wallpaper);
-            drop(m_wallpaper_blur);
-            m_wallpaper_path.clear();
-            m_wallpaper_theme = -1;
-        }
+                                 (m_ui_mode == UiMode::Metro && !m_metro_themed) || m_ui_mode == UiMode::Entropy ||
+                                 (m_ui_mode == UiMode::Line && m_ln_colors != LC_Theme);
+        if (ownBackdrop) FreeThemeBackdrop();
+        if (old == UiMode::Entropy) { EntFreeArt(); m_hud_key.clear(); m_ent_themes.clear(); m_ent_skies.clear(); }
         if (old == UiMode::Deck) { m_deck_row = 0; m_deck_scroll = 0.0f; }
     }
 
+    void Menu::FreeThemeBackdrop() {
+        m_video_player.Close();
+        for (SDL_Texture **t : { &m_wallpaper, &m_wallpaper_blur }) { if (*t) m_gfx->FreeImage(*t); *t = nullptr; }
+        m_wallpaper_path.clear();
+        m_wallpaper_theme = -1;
+    }
+
     Menu::Action Menu::OnButtonTheming(Btn b) {
+        if (b != Btn::Down && b != Btn::Up) m_th_asked.stale = true;   // this may change one of them
         auto openWidgets = [&]() {
             m_screen = Screen::Widgets;
             m_widget_cursor = 0;
@@ -1354,7 +1373,7 @@ namespace sl::menu::ui {
             if (b == Btn::Up)   m_theming_cursor = rows[(at + rn - 1) % rn];
         }
         auto cycleUiMode = [&]() {
-            const int dir = (b == Btn::Right) ? +1 : -1;
+            const int dir = (b == Btn::Left) ? -1 : +1;
             const UiMode old = m_ui_mode;
             m_ui_mode = StepUiMode(m_ui_mode, dir);
             LayoutLeft(old);
@@ -1371,7 +1390,7 @@ namespace sl::menu::ui {
             SaveSettings();
         };
         auto cycleAlign = [&]() {
-            const int dir = (b == Btn::Right) ? +1 : -1;
+            const int dir = (b == Btn::Left) ? -1 : +1;
             m_align = (TextAlign)(((int)m_align + dir + 3) % 3);
             SaveSettings();
         };
@@ -1425,6 +1444,15 @@ namespace sl::menu::ui {
                 m_metro_themed = !m_metro_themed;
             }
             SaveSettings();
+        }
+        if (b == Btn::Left || b == Btn::Right || b == Btn::A) {
+            const int dir = b == Btn::Left ? -1 : 1, row = m_theming_cursor;
+            if (row == TH_EntTheme) EntThemeStep(dir);
+            if (row == TH_EntSky)   EntSkyStep(dir);
+            if (row == TH_EntFilter) m_ent_filter = !m_ent_filter;
+            if (row == TH_EntDither) m_ent_dither = !m_ent_dither;
+            if (row >= TH_LnColors && row <= TH_LnNames) LineStep(row, dir);
+            if (row >= TH_EntTheme && row <= TH_LnNames) SaveSettings();
         }
         if (m_theming_cursor == TH_Mii && b == Btn::A) OpenMiiPicker();
         if ((m_theming_cursor == TH_NxeTint || m_theming_cursor == TH_NxeIcon) && b == Btn::A) {
@@ -1501,12 +1529,6 @@ namespace sl::menu::ui {
         }
         if (m_theming_cursor == TH_Online && (b == Btn::Left || b == Btn::Right || b == Btn::A)) {
             m_online_count = !m_online_count;
-            SaveSettings();
-        }
-        if (m_theming_cursor == TH_Players && (b == Btn::Left || b == Btn::Right || b == Btn::A)) {
-            m_nextendo_players = !m_nextendo_players;
-            if (!m_nextendo_players) m_players.clear();
-            m_players_tick = 0;
             SaveSettings();
         }
         if (m_theming_cursor == TH_DiscordAlerts && (b == Btn::Left || b == Btn::Right || b == Btn::A)) {
@@ -1595,6 +1617,10 @@ namespace sl::menu::ui {
         if ((m_theming_cursor == TH_TileCols || m_theming_cursor == TH_TileRows) &&
             (b == Btn::Left || b == Btn::Right))
             stepWall(b == Btn::Right ? +1 : -1);
+        if (m_theming_cursor == TH_LaunchAnim && (b == Btn::Left || b == Btn::Right || b == Btn::A)) {
+            m_launch_anim = !m_launch_anim;
+            SaveSettings();
+        }
         if (m_theming_cursor == TH_Wrap && (b == Btn::Left || b == Btn::Right))
             toggleWrap();
         if (m_theming_cursor == TH_Hints && (b == Btn::Left || b == Btn::Right))
@@ -1652,7 +1678,10 @@ namespace sl::menu::ui {
                     break;
                 case TH_About:       m_screen = Screen::About;        m_about_scroll = 0; break;
                 case TH_Back:        m_screen = Screen::Main; break;
-                default: break; // UI mode / text pos / list icons: left/right already handles them
+                case TH_UiMode:      cycleUiMode(); break;
+                case TH_TextPos:     cycleAlign(); break;
+                case TH_ListIcons:   toggleListIcons(); break;
+                default: break;      // the rest are handled above
             }
         }
         if (b == Btn::B) m_screen = Screen::Main;
@@ -1661,7 +1690,7 @@ namespace sl::menu::ui {
     // Widgets submenu: list detected Lua widgets
     Menu::Action Menu::OnButtonWidgets(Btn b) {
         const int n = m_widgets.Count();
-        if (b == Btn::B) { m_screen = Screen::Theming; m_sub_scroll = TH_Widgets; return Action::None; }
+        if (b == Btn::B) { BackToTheming(TH_Widgets); return Action::None; }
         if (n == 0) return Action::None;
         if (b == Btn::Down) m_widget_cursor = (m_widget_cursor + 1) % n;
         if (b == Btn::Up)   m_widget_cursor = (m_widget_cursor + n - 1) % n;
@@ -1822,10 +1851,9 @@ namespace sl::menu::ui {
     void Menu::SaveIconPackSetting() {
         EnsureUserConfigDir();
         const std::string path = GetUserConfigPath("icon_pack.txt");
-        FILE *fp = fopen(path.c_str(), "w");
+        cfg::Writer fp(path);
         if (!fp) return;
         fprintf(fp, "icon_pack=%d\n", m_icon_pack_idx);
-        fclose(fp);
     }
     void Menu::CycleBackground(int dir) {
         if (!m_theme.IsCustom(m_editing_theme)) return;
@@ -1884,35 +1912,30 @@ namespace sl::menu::ui {
         m_pick_preview  = preview;
         m_screen        = Screen::ColorPicker;
     }
+    // One list for what is drawn, stepped through and tapped, so the cursor can
+    // not stop on a row that is not there.
+    std::vector<int> Menu::EditorRows() const {
+        std::vector<int> v;
+        if (!m_theme.IsCustom(m_editing_theme)) return v;
+        const Theme &c = m_theme.CustomAt(m_editing_theme);
+        for (int i = 0; i < EF_Count; i++) {
+            if ((IsRibbonRow(i) || IsFxColourRow(i)) && !StyleHasParams(c.background_style)) continue;
+            if (i == EF_FxX && !StyleHasFxX(c.background_style)) continue;
+            if (i == EF_FxCam && !StyleHasFxCam(c.background_style)) continue;
+            if (IsBlurRadiusRow(i) && !c.wallpaper_blur) continue;
+            v.push_back(i);
+        }
+        return v;
+    }
     Menu::Action Menu::OnButtonEditor(Btn b) {
         if (!m_theme.IsCustom(m_editing_theme)) { m_screen = Screen::Themes; return Action::None; }
         Theme &c = m_theme.CustomAt(m_editing_theme);
 
-        if (b == Btn::Down) {
-            m_edit_cursor = (m_edit_cursor + 1) % EF_Count;
-            auto skipHidden = [&](int &cursor, int dir) {
-                while ((IsRibbonRow(cursor) || IsFxColourRow(cursor))
-                       && !StyleHasParams(c.background_style)) {
-                    cursor = (cursor + dir + EF_Count) % EF_Count;
-                }
-                while (IsBlurRadiusRow(cursor) && !c.wallpaper_blur) {
-                    cursor = (cursor + dir + EF_Count) % EF_Count;
-                }
-            };
-            skipHidden(m_edit_cursor, +1);
-        }
-        if (b == Btn::Up) {
-            m_edit_cursor = (m_edit_cursor + EF_Count - 1) % EF_Count;
-            auto skipHidden = [&](int &cursor, int dir) {
-                while ((IsRibbonRow(cursor) || IsFxColourRow(cursor))
-                       && !StyleHasParams(c.background_style)) {
-                    cursor = (cursor + dir + EF_Count) % EF_Count;
-                }
-                while (IsBlurRadiusRow(cursor) && !c.wallpaper_blur) {
-                    cursor = (cursor + dir + EF_Count) % EF_Count;
-                }
-            };
-            skipHidden(m_edit_cursor, -1);
+        if (b == Btn::Down || b == Btn::Up) {
+            const std::vector<int> rows = EditorRows();
+            const int n = (int)rows.size();
+            const int at = (int)(std::find(rows.begin(), rows.end(), m_edit_cursor) - rows.begin());
+            m_edit_cursor = rows[at >= n ? 0 : (at + (b == Btn::Down ? 1 : n - 1)) % n];
         }
 
         if (m_edit_cursor == EF_Background) {
@@ -1934,59 +1957,16 @@ namespace sl::menu::ui {
             if ((b == Btn::Right || b == Btn::Left || b == Btn::A) && !IsVideoPath(c.wallpaper))
                 c.wallpaper_blur = !c.wallpaper_blur;
         }
-        if (m_edit_cursor == EF_WallpaperBlurRadius) {
-            if (b == Btn::Right) c.wallpaper_blur_radius = (c.wallpaper_blur_radius < 32) ? c.wallpaper_blur_radius + 2 : 2;
-            if (b == Btn::Left)  c.wallpaper_blur_radius = (c.wallpaper_blur_radius >  2) ? c.wallpaper_blur_radius - 2 : 32;
-        }
         if (m_edit_cursor == EF_WallpaperSnow) {
             if (b == Btn::Right || b == Btn::Left || b == Btn::A) c.wallpaper_snow = !c.wallpaper_snow;
         }
 
-        // Icon plate opacity, in 1/16th steps so the whole range is a sensible
-        // number of presses. Clamps at both ends rather than wrapping: sliding
-        // off "opaque" straight to "invisible" is never what you meant.
-        if (m_edit_cursor == EF_IconBgAlpha) {
-            const int step = 16;
-            if (b == Btn::Right) c.icon_bg_alpha = (c.icon_bg_alpha + step > 255) ? 255 : c.icon_bg_alpha + step;
-            if (b == Btn::Left)  c.icon_bg_alpha = (c.icon_bg_alpha - step <   0) ?   0 : c.icon_bg_alpha - step;
-        }
-
-        // Adjust ribbon parameters with left/right.
-        if (StyleHasParams(c.background_style)) {
-            if (m_edit_cursor == EF_RibbonLines) {
-                if (b == Btn::Right) c.Fx().lines  = (c.Fx().lines  < 40) ? c.Fx().lines  + 1 : 1;
-                if (b == Btn::Left)  c.Fx().lines  = (c.Fx().lines  >  1) ? c.Fx().lines  - 1 : 40;
-            }
-            if (m_edit_cursor == EF_RibbonThickness) {
-                if (b == Btn::Right) c.Fx().thickness   = (c.Fx().thickness   < 20) ? c.Fx().thickness   + 1 : 1;
-                if (b == Btn::Left)  c.Fx().thickness   = (c.Fx().thickness   >  1) ? c.Fx().thickness   - 1 : 20;
-            }
-            if (m_edit_cursor == EF_RibbonAmplitude) {
-                if (b == Btn::Right) c.Fx().amplitude   = (c.Fx().amplitude   < 60) ? c.Fx().amplitude   + 1 : 5;
-                if (b == Btn::Left)  c.Fx().amplitude   = (c.Fx().amplitude   >  5) ? c.Fx().amplitude   - 1 : 60;
-            }
-            if (m_edit_cursor == EF_RibbonSeed) {
-                if (b == Btn::Right) c.Fx().seed = (c.Fx().seed < 99) ? c.Fx().seed + 1 : 0;
-                if (b == Btn::Left)  c.Fx().seed = (c.Fx().seed >  0) ? c.Fx().seed - 1 : 99;
-            }
-            if (m_edit_cursor == EF_RibbonLayers) {
-                if (b == Btn::Right) c.Fx().layers = (c.Fx().layers < 12) ? c.Fx().layers + 1 : 1;
-                if (b == Btn::Left)  c.Fx().layers = (c.Fx().layers >  1) ? c.Fx().layers - 1 : 12;
-            }
-            if (m_edit_cursor == EF_FxCam) {
-                if (b == Btn::Right) c.Fx().cam = (c.Fx().cam < 200) ? c.Fx().cam + 5 : 200;
-                if (b == Btn::Left)  c.Fx().cam = (c.Fx().cam >   5) ? c.Fx().cam - 5 : 5;
-            }
-            if (m_edit_cursor == EF_FxX) {
-                // Clamped, not wrapped: sliding off one edge of the screen
-                // straight to the other is never what you meant.
-                if (b == Btn::Right) c.Fx().x = (c.Fx().x < 100) ? c.Fx().x + 2 : 100;
-                if (b == Btn::Left)  c.Fx().x = (c.Fx().x >   0) ? c.Fx().x - 2 : 0;
-            }
-            if (m_edit_cursor == EF_RibbonYCenter) {
-                if (b == Btn::Right) c.Fx().y = (c.Fx().y < 1120) ? c.Fx().y + 10 : -400;
-                if (b == Btn::Left)  c.Fx().y = (c.Fx().y > -400) ? c.Fx().y - 10 : 1120;
-            }
+        // Left and right on a number. An effect's own are left alone when the
+        // background has none.
+        if (b == Btn::Left || b == Btn::Right) {
+            const EditorNumber num = EditorNumberOf(c, m_edit_cursor);
+            if (num.value && (!IsRibbonRow(m_edit_cursor) || StyleHasParams(c.background_style)))
+                num.Step(b == Btn::Right ? +1 : -1);
         }
 
         // Leaving the editor keeps the edits: B saves exactly as the Save row
@@ -2009,17 +1989,10 @@ namespace sl::menu::ui {
                 m_kb_row = 0; m_kb_col = 0; m_kb_upper = false;
                 m_screen = Screen::Keyboard;
             } else if (m_edit_cursor == EF_Delete) {
-                m_theme.DeleteCustom(m_editing_theme);
-                m_theme.Save();
-                m_editing_theme = -1;
-                m_theme_cursor = m_theme.CurrentIndex();
-                // The wallpaper cache is keyed by theme index; deleting a
-                // theme shifts every later one down a slot, so the index the
-                // cache remembers can now belong to a different theme.
-                m_wallpaper_theme = -1;
-                SetStatus("Theme deleted");
-                m_sfx_confirm = true;
-                m_screen = Screen::Themes;
+                m_dialog_title  = T("Delete this?");
+                m_dialog_note   = c.name;
+                m_dialog_cursor = 1;   // "No" first
+                m_dialog        = Dialog::ConfirmThemeDelete;
             } else if (SDL_Color *col = EditorColor(c, m_edit_cursor)) {
                 OpenColorPicker(col);
             }
@@ -2070,8 +2043,7 @@ namespace sl::menu::ui {
         if (b == Btn::B) {
             // Revert any live preview back to the applied font, then leave.
             ApplyFont(m_font_applied);
-            m_screen = Screen::Theming;
-            m_sub_scroll = m_theming_cursor;
+            BackToTheming(TH_Fonts);
         }
         return Action::None;
     }
@@ -2105,6 +2077,8 @@ namespace sl::menu::ui {
         }
     }
     void Menu::ApplyFont(int index) {
+        for (auto &kv : m_flow_titles) m_gfx->FreeImage(kv.second);   // in the old font
+        m_flow_titles.clear();
         if (index <= 0 || index >= (int)m_font_paths.size()) {
             m_gfx->ClearContentFont();
             m_font_preview = 0;
@@ -2144,12 +2118,11 @@ namespace sl::menu::ui {
     void Menu::SaveFontConfig() {
         if (!g_sd_ok) return;
         EnsureUserConfigDir();
-        FILE *fp = fopen(GetUserConfigPath("font.cfg").c_str(), "w");
+        cfg::Writer fp(GetUserConfigPath("font.cfg"));
         if (!fp) return;
         const char *name = (m_font_applied >= 0 && m_font_applied < (int)m_font_names.size())
                            ? m_font_names[m_font_applied].c_str() : "Default (System)";
         fprintf(fp, "font=%s\n", name);
-        fclose(fp);
     }
     Menu::Action Menu::OnButtonDialog(Btn b, u64 &out_app_id) {
         if (DialogIsNotice()) {
@@ -2159,7 +2132,7 @@ namespace sl::menu::ui {
             // The menu reads the imported files at start: restart to show them.
             return restart ? Action::Quit : Action::None;
         }
-        if (b == Btn::Up || b == Btn::Down) m_dialog_cursor ^= 1;
+        if (b == Btn::Up || b == Btn::Down || (LineUi() && (b == Btn::Left || b == Btn::Right))) m_dialog_cursor ^= 1;   // side by side there
         if ((m_dialog == Dialog::ConfirmImport || m_dialog == Dialog::ConfirmImportDiscord) &&
             (b == Btn::A || b == Btn::B))
             return OnImportAnswer(b == Btn::A && m_dialog_cursor == 0);
@@ -2174,12 +2147,36 @@ namespace sl::menu::ui {
             m_dialog = Dialog::None;
             if (!yes) { m_pending_launch = 0; m_power_confirm = Action::None; return Action::None; }
             if (which == Dialog::ConfirmCloseForLaunch) {
-                out_app_id = m_pending_launch;
+                const u64 id = m_pending_launch;
                 m_pending_launch = 0;
+                if (m_launch_anim) { StartLaunchAnim(Action::LaunchApp, id); return Action::None; }
+                out_app_id = id;
                 return Action::LaunchApp;
             }
             if (which == Dialog::ConfirmCloseGame) return Action::TerminateApp;
             if (which == Dialog::ConfirmDelete) { FmConfirmDelete(); return Action::None; }
+            if (which == Dialog::ConfirmForget) {
+                if (R_SUCCEEDED(btmsysRemoveAudioDevicePairing(m_bt_forget))) SetStatus(T("Device forgotten"));
+                RefreshBluetooth(true);
+                return Action::None;
+            }
+#ifdef SL_QEXT
+            if (which == Dialog::ConfirmSignOut) { DiscordSignOut(); return Action::None; }
+#endif
+            if (which == Dialog::ConfirmThemeDelete) {
+                m_theme.DeleteCustom(m_editing_theme);
+                m_theme.Save();
+                m_editing_theme = -1;
+                m_theme_cursor = m_theme.CurrentIndex();
+                // The wallpaper cache is keyed by theme index; deleting a
+                // theme shifts every later one down a slot, so the index the
+                // cache remembers can now belong to a different theme.
+                m_wallpaper_theme = -1;
+                SetStatus("Theme deleted");
+                m_sfx_confirm = true;
+                m_screen = Screen::Themes;
+                return Action::None;
+            }
             if (which == Dialog::ConfirmUninstall) { UninstallGame(); return Action::None; }
             if (which == Dialog::ConfirmUpdate) { StartOta(); return Action::None; }
             if (which == Dialog::ConfirmRetroArch) {
@@ -2203,7 +2200,7 @@ namespace sl::menu::ui {
     // screenshots (sdmc:/slaunch/previews, shipped with the menu), because a
     // layout is something you choose by looking at it.
     static const char *kLayoutFiles[] = { "list", "line", "grid", "cover",
-                                          "shelf", "xmb", "flow", "deck", "metro", "blades", "nxe" };
+                                          "shelf", "xmb", "flow", "deck", "metro", "blades", "nxe", "entropy" };
     static_assert(sizeof(kLayoutFiles) / sizeof(kLayoutFiles[0]) == (size_t)UiMode::Count,
                   "one preview per layout");
 
@@ -2226,26 +2223,8 @@ namespace sl::menu::ui {
     }
 
     // Break text into lines no wider than `width`, at spaces.
-    std::vector<std::string> Menu::WrapText(FontSize fs, const std::string &text, int width) {
-        std::vector<std::string> lines;
-        std::string line, word;
-        auto flush_word = [&]() {
-            if (word.empty()) return;
-            const std::string tryl = line.empty() ? word : line + " " + word;
-            if (!line.empty() && m_gfx->TextWidth(fs, tryl.c_str()) > width) {
-                lines.push_back(line);
-                line = word;
-            } else {
-                line = tryl;
-            }
-            word.clear();
-        };
-        for (char c : text) {
-            if (c == ' ') flush_word(); else word += c;
-        }
-        flush_word();
-        if (!line.empty()) lines.push_back(line);
-        return lines;
+    std::vector<std::string> Menu::WrapText(FontSize fs, const std::string &text, int width, int max) {
+        return wrap::Lines(text, [&](const std::string &l) { return m_gfx->TextWidth(fs, l.c_str()) <= width; }, max);
     }
 
     void Menu::DrawOobe() {
@@ -2253,15 +2232,16 @@ namespace sl::menu::ui {
         const int W = gfx::Gfx::Width, H = gfx::Gfx::Height;
 
         static const char *kLayoutNames[] = { "List", "Line", "Grid", "Cover",
-                                              "Shelf", "XMB", "Flow", "Deck", "Metro", "Blades", "NXE" };
+                                              "Shelf", "XMB", "Flow", "Deck", "Metro", "Blades", "NXE", "Entropy" };
         static const char *kLayoutDesc[] = {
-            "A simple scrolling list", "A carousel of covers",
+            "A simple scrolling list", "The HOME Menu: a row of icons over the system's buttons",
             "A wall of tiles", "One big cover at a time",
             "A shelf of covers with details", "The PlayStation cross-media bar",
             "3D game cases on a mirrored floor", "Steam Deck: hero, covers and news",
             "The Xbox 360 dashboard: tabs of tiles and the Guide",
             "The first Xbox 360 dashboard: a curved blade per category",
-            "The New Xbox Experience: channels and a row of cards" };
+            "The New Xbox Experience: channels and a row of cards",
+            "The Entropy desktop: a row of games over the system's icons" };
 
         struct Page { const char *title; };
         const Page pages[kOobeSteps] = {
@@ -2378,6 +2358,7 @@ namespace sl::menu::ui {
                     if (ry < sy + 4 || ry + rowH > sy + sh - 4) continue;
                     const bool sel = i == m_theme_cursor;
                     const Theme &th = m_theme.At(i);
+                    PopupRow(i, sx, (int)ry, sw, rowH);
                     if (sel) lit(sx + 10, (int)ry + 3, sw - 20, rowH - 6);
                     else if (i + 1 < n) m_gfx->FillRect(sx + 26, (int)ry + rowH - 1, sw - 52, 1, lineC);
                     m_gfx->Text(FontSize::Normal, sx + 30, (int)ry + (rowH - lhN) / 2, sel ? onAccent : t.fg, T(th.name));
@@ -2445,6 +2426,7 @@ namespace sl::menu::ui {
                 constexpr int sw = 680, rh = 72;
                 const int sx = (W - sw) / 2, sy = kTop + 40;
                 sheet(sx, sy, sw, rh + 24);
+                PopupRow(0, sx, sy, sw, rh + 24);
                 lit(sx + 12, sy + 12, sw - 24, rh);
                 m_gfx->Text(FontSize::Normal, sx + 36, sy + 12 + (rh - lhN) / 2, onAccent, T("Check for updates on startup"));
                 // A switch, on or off.
@@ -2493,6 +2475,16 @@ namespace sl::menu::ui {
         return c;
     }
 
+    // Rows that do not apply are left out, so a row's place in the list is not
+    // its number: scrolled to that, the list slid back up from below.
+    void Menu::BackToTheming(int row) {
+        m_screen = Screen::Theming;
+        m_theming_cursor = row;
+        const std::vector<int> rows = ThemingRows();
+        const auto at = std::find(rows.begin(), rows.end(), row);
+        m_sub_scroll = at == rows.end() ? 0.0f : (float)(at - rows.begin());
+    }
+
     std::vector<int> Menu::ThemingRows() const {
         std::vector<int> v;
         v.reserve(TH_Count);
@@ -2512,9 +2504,14 @@ namespace sl::menu::ui {
             if (i == TH_ShelfStyle && m_ui_mode != UiMode::Shelf && m_ui_mode != UiMode::XMB) continue;
             if (i == TH_MetroColors && m_ui_mode != UiMode::Metro && m_ui_mode != UiMode::NXE) continue;
             if ((i == TH_NxeTint || i == TH_NxeIcon) && !(m_ui_mode == UiMode::NXE && m_nxe_themed)) continue;
-            if (i == TH_Mii && m_ui_mode != UiMode::NXE && m_ui_mode != UiMode::Metro) continue;
-            if (i == TH_Backdrop && m_ui_mode != UiMode::Shelf && m_ui_mode != UiMode::Line &&
-                m_ui_mode != UiMode::Deck) continue;
+            if (i >= TH_EntTheme && i <= TH_EntDither && m_ui_mode != UiMode::Entropy) continue;
+            if (i >= TH_LnColors && i <= TH_LnNames && m_ui_mode != UiMode::Line) continue;
+            if (i == TH_TextPos && m_ui_mode == UiMode::Line) continue;
+            // Its lists, letters and icons are its own.
+            if ((i == TH_TextPos || i == TH_ListIcons || i == TH_IconPack || i == TH_Fonts) && m_ui_mode == UiMode::Entropy) continue;
+            if (i == TH_Mii && m_ui_mode != UiMode::NXE) continue;   // the one layout a Mii stands in
+            if (i == TH_Backdrop && m_ui_mode != UiMode::Shelf && m_ui_mode != UiMode::Deck &&
+                !(m_ui_mode == UiMode::Line && m_ln_colors == LC_Theme)) continue;
             // The wall shape is only meaningful where there is a wall.
             if ((i == TH_TileCols || i == TH_TileRows) && m_ui_mode != UiMode::Grid) continue;
 #ifndef SL_QEXT
@@ -2549,20 +2546,21 @@ namespace sl::menu::ui {
         DrawTopBar("Theming");
         const char *modes[(int)UiMode::Count] = { T("List"), T("Line"), T("Grid"), T("Cover"),
                                   T("Shelf"), T("XMB"), T("Flow"), T("Deck"), T("Metro"),
-                                  T("Blades"), T("NXE") };
+                                  T("Blades"), T("NXE"), T("Entropy") };
         const char *aligns[3] = { T("Left"), T("Center"), T("Right") };
         std::vector<std::string> labels = {
             T("Themes"), T("UI mode"), T("Text position"), T("List icons"),
-            T("Icon pack"), T("Anti-aliasing"), T("Shelf style"), T("Metro colours"), T("Panel tint"), T("Icon colour"), T("Mii"), T("Vertical covers"), T("Background art"),
+            T("Icon pack"), T("Anti-aliasing"), T("Shelf style"), T("Metro colours"), T("Panel tint"), T("Icon colour"), T("Entropy theme"), T("Wallpaper"), T("Icon colour filter"), T("Icon dithering"),
+            T("Line colours"), T("Icon size"), T("Icon corners"), T("Button shape"), T("Names"), T("Mii"), T("Vertical covers"), T("Background art"),
             T("Columns"), T("Rows"),
             T("Box art region"), T("SteamGridDB"), T("SteamGridDB key"), T("Flow layout"),
-            T("Wrap around"), T("Button hints"), T("Position counter"),
+            T("Launch animation"), T("Wrap around"), T("Button hints"), T("Position counter"),
             T("RetroArch games"), T("Collections"),
             T("Show hidden games"), T("Fonts"), T("Language"),
             T("Music"), T("Widgets"),
             T("Menu entries"),
             T("Screen timeout"), T("Screen timeout (TV)"), T("Ask who's playing"), T("Start as user"), T("Lock screen"), T("Lock passcode"),
-            T("Welcome screen"), T("Check for updates"), T("Online count"), T("Nextendo players"), T("Discord notifications"), T("Discord in games"), T("Discord sound"), T("Discord game status"), T("USB file transfer"),
+            T("Welcome screen"), T("Check for updates"), T("Online count"), T("Discord notifications"), T("Discord in games"), T("Discord sound"), T("Discord game status"), T("USB file transfer"),
             T("Bring over a setup"),
             T("About"), T("Back")
         };
@@ -2586,7 +2584,22 @@ namespace sl::menu::ui {
         auto hex = [](SDL_Color c) { char b[8]; snprintf(b, sizeof(b), "#%02X%02X%02X", c.r, c.g, c.b); return std::string(b); };
         values[TH_NxeTint] = hex(m_nxe_tint);
         values[TH_NxeIcon] = hex(m_nxe_icon);
-        if (m_ui_mode == UiMode::NXE || m_ui_mode == UiMode::Metro) values[TH_Mii] = MiiPickName(m_mii_pick);
+        if (m_ui_mode == UiMode::NXE) values[TH_Mii] = MiiPickName(m_mii_pick);
+        if (m_ui_mode == UiMode::Entropy) {
+            values[TH_EntTheme] = EntThemeName();
+            values[TH_EntSky]   = EntSkyName();
+            values[TH_EntFilter] = m_ent_filter ? T("On") : T("Off");
+            values[TH_EntDither] = m_ent_dither ? T("On") : T("Off");
+        }
+        {
+            static const char *kColours[] = { "Theme", "Basic white", "Basic black" }, *kSizes[] = { "Small", "Medium", "Large" };
+            static const char *kShapes[] = { "Round", "Square", "None" };
+            values[TH_LnColors]  = T(kColours[m_ln_colors]);
+            values[TH_LnSize]    = T(kSizes[m_ln_size]);
+            values[TH_LnCorners] = T(m_ln_round ? "Round" : "Square");
+            values[TH_LnButtons] = T(kShapes[m_ln_buttons]);
+            values[TH_LnNames]   = m_ln_names ? T("Under every icon") : T("Over the picked one");
+        }
         values[TH_Backdrop]    = m_backdrop == Backdrop::Off ? T("Off")
                                : m_backdrop == Backdrop::Icon ? T("Game icon") : T("Screenshot");
         {
@@ -2596,6 +2609,7 @@ namespace sl::menu::ui {
             snprintf(c, sizeof(c), "%d", TileRowsVis());
             values[TH_TileRows] = c;
         }
+        values[TH_LaunchAnim]  = m_launch_anim ? T("On") : T("Off");
         values[TH_Wrap]        = m_wrap_nav ? T("On") : T("Off");
         values[TH_Hints]       = m_show_hints ? T("On") : T("Off");
         values[TH_Counter]     = m_show_counter ? T("On") : T("Off");
@@ -2608,16 +2622,17 @@ namespace sl::menu::ui {
         values[TH_Language]    = kLangs[m_lang_idx].name
                                ? T(kLangs[m_lang_idx].name) : T("Automatic");
         values[TH_Music]       = m_music.Enabled() ? T("On") : T("Off");
-        values[TH_Sleep]       = SleepPlanText(false);
-        values[TH_SleepTv]     = SleepPlanText(true);
-        values[TH_AskUser]     = AskUserEnabled() ? T("On") : T("Off");
-        values[TH_AutoUser]    = AutoUserName();
+        // These come from the system and the card, too slow to ask for every frame.
+        if (m_th_asked.stale) m_th_asked = { SleepPlanText(false), SleepPlanText(true), AutoUserName(), AskUserEnabled(), false };
+        values[TH_Sleep]       = m_th_asked.sleep;
+        values[TH_SleepTv]     = m_th_asked.sleep_tv;
+        values[TH_AskUser]     = m_th_asked.ask_user ? T("On") : T("Off");
+        values[TH_AutoUser]    = m_th_asked.auto_user;
         values[TH_Lock]        = m_lock_on ? T("On") : T("Off");
         values[TH_Passcode]    = m_lock_hash ? T("Set") : T("None");
         values[TH_Welcome]     = m_welcome_enabled ? T("On") : T("Off");
         values[TH_Updates]     = m_check_updates ? T("On") : T("Off");
         values[TH_Online]      = m_online_count ? T("On") : T("Off");
-        values[TH_Players]     = m_nextendo_players ? T("On") : T("Off");
         values[TH_DiscordAlerts] = m_discord_alerts ? T("On") : T("Off");
         values[TH_DiscordGame]   = m_discord_game_alerts ? T("On") : T("Off");
         values[TH_DiscordRpc]    = m_discord_rpc ? T("On") : T("Off");
@@ -2654,8 +2669,7 @@ namespace sl::menu::ui {
     Menu::Action Menu::OnButtonMusic(Btn b) {
         const int n = m_music.TrackCount();
         if (b == Btn::B) {
-            m_screen = m_from_theming_music ? Screen::Theming : BackTarget();
-            if (m_from_theming_music) m_sub_scroll = TH_Music;
+            if (m_from_theming_music) BackToTheming(TH_Music); else m_screen = BackTarget();
             m_from_theming_music = false;
             return Action::None;
         }
@@ -2698,7 +2712,9 @@ namespace sl::menu::ui {
         if (m_music_art) { m_gfx->FreeImage(m_music_art); m_music_art = nullptr; }
         m_music_art_idx = i;
         const std::vector<u8> img = m_music.CoverArt(i);
-        if (!img.empty()) m_music_art = m_gfx->LoadImageScaled(img.data(), img.size(), 360, 360);
+        if (!img.empty() && !m_hb_icons.Plain())
+            m_music_art = m_hb_icons.LoadAs(SDL_IOFromConstMem(img.data(), img.size()), kMuArt);
+        else if (!img.empty()) m_music_art = m_gfx->LoadImageScaled(img.data(), img.size(), 360, 360);
         return m_music_art;
     }
     std::string Menu::FormatTime(double seconds) {
@@ -2712,19 +2728,22 @@ namespace sl::menu::ui {
         const Theme &t = m_theme.Current();
         const int     W = gfx::Gfx::Width;
         SDL_Texture *art = MusicArt();
-        if (art) m_gfx->DrawCover(art, 40);
+        const bool ent = EntropyUi();
+        if (art && !OwnColours()) m_gfx->DrawCover(art, 40);
         DrawTopBar("Music");
 
         const int n = m_music.TrackCount();
         if (n == 0) {
-            m_gfx->TextCentered(FontSize::Normal, W / 2, 300, t.dim, T("No music found"));
-            m_gfx->TextCentered(FontSize::Small, W / 2, 340, t.dim,
-                                T("Put mp3/ogg files in sdmc:/slaunch/music"));
+            LkNotice(T("No music found"), T("Put mp3/ogg files in sdmc:/slaunch/music"));
             DrawHint({ {{"b"}, "Back"} });
             return;
         }
         const int cur = m_music.TrackIndex();
 
+        // The Xbox dashboards' glass under each part.
+        LkSheet({ kMuArtX - 18, kMuListY - 8, kMuListX - kMuArtX - 18, kMuRows * kMuRowH + 12 });
+        LkSheet({ kMuListX - 24, kMuListY - 8, W - 80 - kMuListX + 48, kMuRows * kMuRowH + 12 });
+        LkSheet({ kMuArtX - 18, 570, W - 160 + 36, 62 });
         // now playing
         m_gfx->FillRect(kMuArtX - 2, kMuArtY - 2, kMuArt + 4, kMuArt + 4, WithAlpha(t.dim, 60));
         if (art) {
@@ -2744,6 +2763,10 @@ namespace sl::menu::ui {
         if (m_music.Shuffle()) state += std::string("  -  ") + T("Shuffle");
         char vol[48];
         snprintf(vol, sizeof(vol), "%s %d%%", T("Volume"), m_music.Volume());
+        if (ent) {
+            state = EntLower(state);
+            snprintf(vol, sizeof(vol), "%s", EntLower(vol).c_str());
+        }
         const int sy = ty + m_gfx->LineHeight(FontSize::Normal) + 6;
         const int sw = kMuListX - kMuArtX - 30;
         m_gfx->Text(FontSize::Small, kMuArtX, sy, t.dim, Ellipsize(state, sw, FontSize::Small).c_str());
@@ -2754,7 +2777,7 @@ namespace sl::menu::ui {
         // centred - clamped, so a short library starts at the top.
         const float top = (float)std::clamp(m_music_cursor - kMuRows / 2, 0, std::max(0, n - kMuRows));
         m_music_scroll += (top - m_music_scroll) * 0.30f;
-        if (std::abs(top - m_music_scroll) < 0.01f) m_music_scroll = top;
+        if (ent || std::abs(top - m_music_scroll) < 0.01f) m_music_scroll = top;
         const int listW = W - 80 - kMuListX;
         const int first = std::max(0, (int)m_music_scroll - 1);
         const int last  = std::min(n - 1, (int)m_music_scroll + kMuRows + 1);
@@ -2762,39 +2785,41 @@ namespace sl::menu::ui {
             const float d = (float)i - m_music_scroll;
             const int   y = kMuListY + (int)(d * kMuRowH);
             if (y < kMuListY - 4 || y > kMuListY + (kMuRows - 1) * kMuRowH + 4) continue;
-            const Uint8 a = 255;
             const bool  sel = (i == m_music_cursor);
-            if (sel) m_gfx->FillRect(kMuListX - 12, y, listW + 24, kMuRowH - 4, WithAlpha(t.accent, 40));
+            if (ent) {
+                const double len = m_music.Duration(i);
+                if (i < (int)top + kMuRows)
+                    EntLine({ kMuListX - 12, y, listW + 24, kMuRowH }, m_music.TrackName(i), len > 0.0 ? FormatTime(len) : "", sel,
+                            i == cur ? "music" : "", nullptr, i == cur);
+                continue;
+            }
+            const SDL_Rect row{ kMuListX - 12, y, listW + 24, kMuRowH - 4 };
+            if (sel) LkPick(row); else LkPlate(row);
+            RowMark mk;
+            mk.hot = i == cur;
             if (i == cur) {                          // what is playing
                 const int cy = y + (kMuRowH - 4) / 2;
+                const SDL_Color c = sel ? LkInk(true) : t.accent;
                 if (m_music.Enabled())
-                    m_gfx->FillTriangle(kMuListX, cy - 7, kMuListX + 11, cy, kMuListX, cy + 7, WithAlpha(t.accent, a));
+                    m_gfx->FillTriangle(kMuListX, cy - 7, kMuListX + 11, cy, kMuListX, cy + 7, c);
                 else {
-                    m_gfx->FillRect(kMuListX, cy - 7, 4, 14, WithAlpha(t.accent, a));
-                    m_gfx->FillRect(kMuListX + 7, cy - 7, 4, 14, WithAlpha(t.accent, a));
+                    m_gfx->FillRect(kMuListX, cy - 7, 4, 14, c);
+                    m_gfx->FillRect(kMuListX + 7, cy - 7, 4, 14, c);
                 }
             }
             const double dur = m_music.Duration(i);
-            const std::string dtxt = dur > 0.0 ? FormatTime(dur) : std::string();
-            const int dw = m_gfx->TextWidth(FontSize::Small, dtxt.c_str());
-            const int lh = m_gfx->LineHeight(FontSize::Small);
-            const int yy = y + (kMuRowH - 4 - lh) / 2;
-            m_gfx->Text(FontSize::Small, kMuListX + 22, yy,
-                        WithAlpha(i == cur ? t.accent : (sel ? t.title : t.fg), a),
-                        Ellipsize(m_music.TrackName(i), listW - 22 - dw - 20, FontSize::Small).c_str());
-            if (!dtxt.empty())
-                m_gfx->Text(FontSize::Small, kMuListX + listW - dw, yy, WithAlpha(t.dim, a), dtxt.c_str());
+            LkWords({ kMuListX + 22, row.y, listW - 22, row.h }, m_music.TrackName(i), dur > 0.0 ? FormatTime(dur) : std::string(), sel, 255,
+                    mk, FontSize::Small);
         }
 
         // progress
         const double dur = m_music.Duration(cur);
         const double pos = std::min(m_music.Position(), dur > 0.0 ? dur : 1e9);
         const int barW = W - 80 - kMuArtX;
-        m_gfx->FillRect(kMuArtX, kMuBarY, barW, 6, WithAlpha(t.dim, 70));
-        if (dur > 0.0)
-            m_gfx->FillRect(kMuArtX, kMuBarY, (int)(barW * (pos / dur)), 6, t.accent);
+        if (ent) EntMeter(kMuArtX, kMuBarY - 6, dur > 0.0 ? (float)(pos / dur) : 0.0f, barW / 10 - 2);
+        else LkBar({ kMuArtX, kMuBarY, barW, 6 }, dur > 0.0 ? (float)(pos / dur) : 0.0f);
         const std::string el = FormatTime(pos), tot = dur > 0.0 ? FormatTime(dur) : std::string("--:--");
-        const int lh = m_gfx->LineHeight(FontSize::Small);
+        const int lh = m_gfx->LineHeight(FontSize::Small) + (ent ? 6 : 0);
         m_gfx->Text(FontSize::Small, kMuArtX, kMuBarY - lh - 6, t.fg, el.c_str());
         m_gfx->Text(FontSize::Small, kMuArtX + barW - m_gfx->TextWidth(FontSize::Small, tot.c_str()),
                     kMuBarY - lh - 6, t.dim, tot.c_str());
@@ -2805,34 +2830,33 @@ namespace sl::menu::ui {
                    {{"b"}, "Back"} });
     }
     // Touch: a track row plays it, the bar seeks, the cover plays / pauses.
-    void Menu::OnTouchMusic(int x, int y) {
-        const int n = m_music.TrackCount();
-        if (n == 0) return;
-        const int W = gfx::Gfx::Width;
-        if (y >= kMuBarY - 20 && y <= kMuBarY + 26 && x >= kMuArtX && x <= W - 80) {
+    bool Menu::OnTouchMusic(int phase, int x, int y) {
+        constexpr int kBar = -2;   // m_touch_row while a finger is on the bar
+        if (m_music.TrackCount() == 0) return false;
+        const int W = gfx::Gfx::Width, art_w = kMuArt;
+        if (phase == 0 && y >= kMuBarY - 20 && y <= kMuBarY + 26 && x >= kMuArtX - 10 && x <= W - 70) m_touch_row = kBar;
+        if (m_touch_row == kBar) {
             const double dur = m_music.Duration(m_music.TrackIndex());
-            if (dur > 0.0) m_music.Seek(dur * (x - kMuArtX) / (double)(W - 80 - kMuArtX));
-            return;
+            const double at = std::clamp((x - kMuArtX) / (double)(W - 80 - kMuArtX), 0.0, 1.0);
+            // On touch, and where it is let go: not at every step between.
+            if (dur > 0.0 && (phase == 0 || (phase == 2 && std::abs(x - m_touch_start_x) > 4))) m_music.Seek(dur * at);
+            return true;
         }
-        if (x >= kMuArtX && x < kMuArtX + kMuArt && y >= kMuArtY && y < kMuArtY + kMuArt) {
+        if (phase == 0 && x >= kMuArtX && x < kMuArtX + art_w && y >= kMuArtY && y < kMuArtY + art_w) {
             m_music.SetEnabled(!m_music.Enabled());
-            return;
+            m_touch_swallow = true;
+            return true;
         }
-        if (x >= kMuListX - 12 && y >= kMuListY && y < kMuListY + kMuRows * kMuRowH) {
-            const int i = (int)lroundf(m_music_scroll) + (y - kMuListY) / kMuRowH;
-            if (i < 0 || i >= n) return;
-            m_music_cursor = i;
-            OnButtonMusic(Btn::A);
-        }
+        return false;
     }
     // Homebrew (.nro) browser
     void Menu::LoadHbPins() {
         m_hb_pins.clear();
         FILE *fp = fopen(GetUserConfigPath("homebrew.txt").c_str(), "r");
         if (!fp) return;
-        char line[FS_MAX_PATH + 2];
-        while (fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
+        std::string text;
+        while (cfg::ReadLine(fp, text)) {
+            char *line = text.data();
             if (!line[0]) continue;
             hb::HbEntry e;                 // fallback name until ResolvePins runs
             e.path = line;
@@ -2864,7 +2888,7 @@ namespace sl::menu::ui {
             m_pin_running = true;
         } else {
             hb::Resolve(m_hb_pins);   // fallback: synchronous
-            RebuildItems();
+            RebuildKeep();
         }
     }
     void Menu::PollResolvePins() {
@@ -2877,14 +2901,13 @@ namespace sl::menu::ui {
         for (auto &r : m_pin_result)
             for (auto &p : m_hb_pins)
                 if (p.path == r.path) { p.name = r.name; p.icon_key = r.icon_key; break; }
-        RebuildItems();
+        RebuildKeep();
     }
     void Menu::SaveHbPins() {
         EnsureUserConfigDir();
-        FILE *fp = fopen(GetUserConfigPath("homebrew.txt").c_str(), "w");
+        cfg::Writer fp(GetUserConfigPath("homebrew.txt"));
         if (!fp) return;
         for (auto &p : m_hb_pins) fprintf(fp, "%s\n", p.path.c_str());
-        fclose(fp);
     }
     bool Menu::IsHbPinned(const std::string &path) const {
         for (auto &p : m_hb_pins) if (p.path == path) return true;
@@ -2892,6 +2915,7 @@ namespace sl::menu::ui {
     }
     void Menu::LoadHbDonor() {
         m_hb_donor = 0;
+        cfg::Restore("sdmc:/slaunch/config/hb_donor.txt");
         FILE *fp = fopen("sdmc:/slaunch/config/hb_donor.txt", "r");
         if (!fp) return;
         char line[32];
@@ -2901,10 +2925,8 @@ namespace sl::menu::ui {
     void Menu::SaveHbDonor() {
         mkdir("sdmc:/slaunch", 0777);
         mkdir("sdmc:/slaunch/config", 0777);
-        FILE *fp = fopen("sdmc:/slaunch/config/hb_donor.txt", "w");
-        if (!fp) return;
-        fprintf(fp, "%016llX\n", (unsigned long long)m_hb_donor);
-        fclose(fp);
+        if (cfg::Writer fp{ "sdmc:/slaunch/config/hb_donor.txt" })
+            fprintf(fp, "%016llX\n", (unsigned long long)m_hb_donor);
     }
     void Menu::ToggleHbPin(const std::string &path) {
         auto it = std::find_if(m_hb_pins.begin(), m_hb_pins.end(),
@@ -2936,9 +2958,23 @@ namespace sl::menu::ui {
     // entry every frame.
     void Menu::AdoptShortcuts(std::vector<hb::Shortcut> &&found) {
         m_shortcuts = std::move(found);
+        IndexShortcutArt();
+    }
+    void Menu::IndexShortcutArt() {
         m_shortcut_art.clear();
-        for (const auto &sc : m_shortcuts)
-            if (!sc.icon_path.empty()) m_shortcut_art[sc.icon_key] = sc.icon_path;
+        for (const auto *list : { &m_shortcuts, &m_vita })
+            for (const auto &sc : *list)
+                if (!sc.icon_path.empty()) m_shortcut_art[sc.icon_key] = sc.icon_path;
+    }
+    void Menu::RefreshVita() {
+        if (!m_deferred_joined) return;   // the first look is still to come
+        std::vector<hb::Shortcut> now = hb::vista::Games(m_vita);
+        if (std::equal(now.begin(), now.end(), m_vita.begin(), m_vita.end(),
+                       [](const hb::Shortcut &a, const hb::Shortcut &b) { return a.argv == b.argv; }))
+            return;
+        m_vita = std::move(now);
+        IndexShortcutArt();
+        RebuildKeep();
     }
     void Menu::StartHbScan() {
         if (m_hb_scanned || m_hb_scan_running) return;
@@ -2965,7 +3001,7 @@ namespace sl::menu::ui {
         AdoptShortcuts(std::move(m_shortcut_scan_result));
         m_hb_scanned = true;
         if (m_hb_cursor >= (int)m_hb.size()) m_hb_cursor = m_hb.empty() ? 0 : (int)m_hb.size() - 1;
-        RebuildItems();
+        RebuildKeep();
     }
     void Menu::OpenHomebrewBrowser() {
         StartHbScan();   // background; browser shows "Scanning..." until it lands
@@ -3311,8 +3347,7 @@ namespace sl::menu::ui {
         DrawTopBar("Album");
 
         if (m_album.empty()) {
-            m_gfx->TextCentered(FontSize::Normal, W / 2, H / 2 - 20, t.dim,
-                                T("No screenshots or clips found"));
+            LkNotice(T("No screenshots or clips found"));
             DrawStatusHint({ {{"b"}, "Back"}, {{"y"}, "System album"} });
             return;
         }
@@ -3320,15 +3355,18 @@ namespace sl::menu::ui {
         // Chase the cursor rather than jumping to it, at the same rate the other
         // lists use, and settle exactly so it does not creep forever.
         m_album_scroll += ((float)m_album_cursor - m_album_scroll) * 0.30f;
-        if (std::abs((float)m_album_cursor - m_album_scroll) < 0.01f)
+        if (EntropyUi() || std::abs((float)m_album_cursor - m_album_scroll) < 0.01f)
             m_album_scroll = (float)m_album_cursor;
 
         // Preview panel on the right, sized and placed like the XMB thumbnail.
         const int pw = (int)(W * 0.46f);
         const int ph = pw * 9 / 16;
-        const int px = W - pw - 40;
+        const bool ent = EntropyUi();
+        int left, right;
+        LkSpan(left, right);
+        const int px = ent ? W - pw - 60 : (LkMiddle() ? W - 40 : right) - pw;
         const int py = (H - ph) / 2;
-        m_gfx->FillRect(px - 2, py - 2, pw + 4, ph + 4, WithAlpha(t.dim, 60));
+        m_gfx->FillRect(px - 2, py - 2, pw + 4, ph + 4, ent ? t.dim : WithAlpha(t.dim, 60));
 
         // A clip previews live, silently, once the list has come to rest on it
         // - opening a decoder for every row scrolled past would stall the list.
@@ -3350,19 +3388,19 @@ namespace sl::menu::ui {
                                 WithAlpha(t.title, 220));
         }
 
-        // The list, using the XMB placement curve so it matches every other
-        // screen while XMB is the active layout.
-        const int   rows   = 9;
-        const int   pitch  = 44;
+        // The list: round the middle, or a page of it, as the look has its others.
+        const int   rows   = kAlbumRows;
+        const int   pitch  = kAlbumPitch;
+        const float first  = AlbumTop();
         const int   cy0    = H / 2 - (rows / 2) * pitch;
-        const int   listX  = 56;
+        const int   listX  = LkMiddle() ? 60 : left + 12;
         const int   listW  = px - 40 - listX;
         const int   n      = (int)m_album.size();
 
+        LkSheet({ listX - 20, cy0 - pitch / 2 - 10, listW + 40, std::min(rows, n) * pitch + 20 });
         // One extra row each way: at rest they sit off-screen, and during a
         // scroll they are what slides in rather than popping into place.
-        for (int off = -(rows / 2) - 1; off <= rows / 2 + 1; off++) {
-            const int i = (int)lroundf(m_album_scroll) + off;
+        for (int i = (int)std::floor(first) - 1; i <= (int)first + rows + 1; i++) {
             if (i < 0 || i >= n) continue;
 
             // Distance from the cursor in animated space, so brightness, size
@@ -3370,29 +3408,30 @@ namespace sl::menu::ui {
             // the index changes.
             const float d   = (float)i - m_album_scroll;
             const bool  sel = (i == m_album_cursor);
-            const int   y   = cy0 + (int)((d + rows / 2) * pitch);
-            if (y < 60 || y > H - 60) continue;
-            const Uint8 a   = (Uint8)std::max(60.0f, 255.0f - std::abs(d) * 42.0f);
+            const int   y   = cy0 + (int)lroundf(((float)i - first) * pitch);
+            if (y < cy0 - pitch / 2 || y > cy0 + (rows - 1) * pitch + pitch / 2) continue;
+            const bool  mid = first < 0.0f || LkMiddle() || MenuLook() == Look::List || MenuLook() == Look::XMB;
+            const Uint8 a   = mid ? (Uint8)std::max(60.0f, 255.0f - std::abs(d) * 42.0f) : 255;
 
             // The file name is the capture's timestamp; shown as a date, as
             // the viewer does, not as the raw 16 digits and encrypted id.
             const std::string &p = m_album[i];
             const std::string name = CaptureDate(p);
-
-            const FontSize fs = sel ? FontSize::Normal : FontSize::Small;
-            const int      lh = m_gfx->LineHeight(fs);
-            if (sel) {
-                const int s = 9;
-                m_gfx->FillTriangle(listX - 22, y - s, listX - 13, y,
-                                    listX - 22, y + s, WithAlpha(t.accent, a));
+            if (ent) {
+                EntLine({ 50, y - pitch / 2, px - 70, pitch }, name, "", sel, IsVideoPath(p.c_str()) ? "film" : "image");
+                continue;
             }
+
+            const SDL_Rect row{ listX - 12, y - pitch / 2 + 2, listW + 24, pitch - 4 };
+            if (sel) LkPick(row); else LkPlate(row, a);
             const bool        vid   = IsVideoPath(p.c_str());
-            const std::string shown = Ellipsize(name, listW - (vid ? 24 : 0), fs);
-            m_gfx->Text(fs, listX, y - lh / 2,
-                        WithAlpha(sel ? t.title : t.fg, a), shown.c_str());
+            const std::string shown = Ellipsize(name, listW - (vid ? 24 : 0), FontSize::Small);
+            const int         lh    = m_gfx->LineHeight(FontSize::Small);
+            const SDL_Color   ink   = WithAlpha(LkInk(sel), a);
+            m_gfx->Text(FontSize::Small, listX, y - lh / 2, ink, shown.c_str());
             if (vid) {   // small play mark after the name
-                const int mx = listX + m_gfx->TextWidth(fs, shown.c_str()) + 10;
-                m_gfx->FillTriangle(mx, y - 6, mx + 10, y, mx, y + 6, WithAlpha(t.accent, a));
+                const int mx = listX + m_gfx->TextWidth(FontSize::Small, shown.c_str()) + 10;
+                m_gfx->FillTriangle(mx, y - 6, mx + 10, y, mx, y + 6, ink);
             }
         }
 
@@ -3401,52 +3440,33 @@ namespace sl::menu::ui {
         // Position counters are optional; blanking the string here keeps
         // the layout arithmetic below untouched.
         if (!m_show_counter) pos[0] = '\0';
-        const int pwid = m_gfx->TextWidth(FontSize::Small, pos);
-        m_gfx->Text(FontSize::Small, W - 8 - pwid,
-                    H - 8 - m_gfx->LineHeight(FontSize::Small), t.dim, pos);
+        if (ent) m_gfx->Text(FontSize::Small, W - 60 - m_gfx->TextWidth(FontSize::Small, pos), 616, t.dim, pos);
+        else     LkSub(pos);
 
         DrawStatusHint({ {{"a"}, clip ? "Play" : "View"}, {{"x"}, "Slideshow"}, {{"b"}, "Back"},
                          {{"y"}, "System album"} });
     }
     // Touch. Viewer: the outer thirds step through the album, the middle
     // plays / pauses (or shows the info), the bar seeks. List: a row opens.
-    void Menu::OnTouchAlbum(int x, int y) {
+    void Menu::OnTouchAlbumFull(int x, int y) {
         const int W = gfx::Gfx::Width, H = gfx::Gfx::Height;
-        if (m_album.empty()) return;
-        if (m_album_full) {
-            if (m_album_video_active && y > H - 125 && y < H - 90 && m_album_video.Duration() > 0.0) {
-                m_album_video.Seek(m_album_video.Duration() * std::max(0, x - 40) / (double)(W - 80));
-                AlbumPokeUi();
-            } else if (x < W / 3)      OnButtonAlbum(Btn::L);
-            else if (x > W * 2 / 3)    OnButtonAlbum(Btn::R);
-            else                       OnButtonAlbum(Btn::A);
-            return;
-        }
-        const int pitch = 44, cy0 = H / 2 - 4 * pitch;     // DrawAlbum's list rows
-        if (x < (int)(W * 0.54f)) {
-            const int i = (int)lroundf(m_album_scroll) + (int)lroundf((float)(y - cy0) / pitch) - 4;
-            if (i >= 0 && i < (int)m_album.size()) {
-                if (i == m_album_cursor) AlbumShow(i);
-                else                     m_album_cursor = i;
-            }
-        } else {
-            AlbumShow(m_album_cursor);   // the preview opens the selection
-        }
+        if (m_album_video_active && y > H - 125 && y < H - 90 && m_album_video.Duration() > 0.0) {
+            m_album_video.Seek(m_album_video.Duration() * std::max(0, x - 40) / (double)(W - 80));
+            AlbumPokeUi();
+        } else if (x < W / 3)      OnButtonAlbum(Btn::L);
+        else if (x > W * 2 / 3)    OnButtonAlbum(Btn::R);
+        else                       OnButtonAlbum(Btn::A);
     }
-    Menu::Action Menu::OnButtonHomebrew(Btn b) {
+    Menu::Action Menu::OnButtonHomebrew(Btn b, u64 &out_app_id) {
         const int n = (int)m_hb.size();
         if (b == Btn::B) { m_screen = Screen::Main; return Action::None; }
         if (n == 0) return Action::None;
         if (b == Btn::Down) m_hb_cursor = (m_hb_cursor + 1) % n;
         if (b == Btn::Up)   m_hb_cursor = (m_hb_cursor + n - 1) % n;
-        if (b == Btn::A) {   // launch: as an application if a donor is set, else applet
-            m_hb_launch_path = m_hb[m_hb_cursor].path;
-            return m_hb_donor ? Action::LaunchHomebrewApp : Action::LaunchHomebrew;
-        }
-        if (b == Btn::Y) {   // force applet mode (fallback when app mode misbehaves)
-            m_hb_launch_path = m_hb[m_hb_cursor].path;
-            return Action::LaunchHomebrew;
-        }
+        if (b == Btn::A)     // launch: as an application if a donor is set, else applet
+            return LaunchNro(m_hb[m_hb_cursor].path, std::string(), false, false, out_app_id);
+        if (b == Btn::Y)     // force applet mode (fallback when app mode misbehaves)
+            return LaunchNro(m_hb[m_hb_cursor].path, std::string(), true, false, out_app_id);
         if (b == Btn::X) {   // pin / unpin from the main menu
             ToggleHbPin(m_hb[m_hb_cursor].path);
             SetStatus(IsHbPinned(m_hb[m_hb_cursor].path) ? T("Added to the menu") : T("Removed from the menu"));
@@ -3457,20 +3477,22 @@ namespace sl::menu::ui {
         const Theme &t = m_theme.Current();
         DrawTopBar("Homebrew");
         if (m_hb_scan_running) {
-            m_gfx->TextCentered(FontSize::Normal, gfx::Gfx::Width / 2, 320, t.dim,
-                                T("Scanning homebrew..."));
+            LkNotice(T("Scanning homebrew..."));
             DrawHint({ {{"b"}, "Back"} });
             return;
         }
         if (m_hb.empty()) {
-            m_gfx->TextCentered(FontSize::Normal, gfx::Gfx::Width / 2, 320, t.dim,
-                                T("No .nro found in sdmc:/switch"));
+            LkNotice(T("No .nro found in sdmc:/switch"));
             DrawHint({ {{"b"}, "Back"} });
             return;
         }
-        m_hb_icons.SetScale(gfx::IconCache::GridScale);
+        const bool ent = EntropyUi();
+        m_hb_icons.SetScale(ent ? EntArtSize(64) : gfx::IconCache::GridScale);
 
-        const int rowH = 84, top = 118, visible = 6;
+        const int rowH = 84, top = ent ? 118 : 126, visible = 6;
+        int left, right;
+        LkSpan(left, right);
+        LkSheet({ left - 8, top - 14, right - left + 16, std::min(visible, (int)m_hb.size()) * rowH + 4 });
         int start = std::max(0, m_hb_cursor - visible / 2);
         if (start + visible > (int)m_hb.size()) start = std::max(0, (int)m_hb.size() - visible);
         for (int i = 0; i < visible && start + i < (int)m_hb.size(); i++) {
@@ -3478,34 +3500,35 @@ namespace sl::menu::ui {
             const hb::HbEntry &h = m_hb[idx];
             const int y = top + i * rowH;
             const bool sel = (idx == m_hb_cursor);
-            if (sel) m_gfx->FillRect(60, y - 6, gfx::Gfx::Width - 120, rowH - 12, WithAlpha(t.accent, 40));
+            PopupRow(idx, left, y - 6, right - left, rowH);
             SDL_Texture *ic = h.icon_key ? m_hb_icons.Get(h.icon_key) : nullptr;
-            if (ic) m_gfx->DrawImage(ic, 80, y, 64, 64, 255);
-            else    m_gfx->FillRect(80, y, 64, 64, WithAlpha(t.bg_bottom, 180));
-            m_gfx->Text(FontSize::Normal, 164, y + 16, sel ? t.accent : t.fg, h.name.c_str());
-            if (IsHbPinned(h.path))
-                m_gfx->Text(FontSize::Small, gfx::Gfx::Width - 210, y + 22, t.accent, T("pinned"));
+            if (ent) {
+                EntLine({ 50, y - 6, gfx::Gfx::Width - 100, 76 }, h.name, IsHbPinned(h.path) ? EntLower(T("pinned")) : "", sel, "cube", ic);
+                continue;
+            }
+            const SDL_Rect row{ left, y - 6, right - left, rowH - 8 };
+            if (sel) LkPick(row); else LkPlate(row);
+            if (ic) m_gfx->DrawImage(ic, left + 14, y, 64, 64, 255);
+            else    m_gfx->FillRect(left + 14, y, 64, 64, WithAlpha(LkInk(sel), 40));
+            LkWords({ left + 96, row.y, row.w - 120, row.h }, h.name, IsHbPinned(h.path) ? T("pinned") : "", sel, 255);
         }
         char pos[28];
         snprintf(pos, sizeof(pos), "%d / %d", m_hb_cursor + 1, (int)m_hb.size());
         // Position counters are optional; blanking the string here keeps
         // the layout arithmetic below untouched.
         if (!m_show_counter) pos[0] = '\0';
-        m_gfx->Text(FontSize::Small, gfx::Gfx::Width - 150, 74, t.dim, pos);
-        DrawHint(m_hb_donor ? "A: Run as app   Y: Applet mode   X: Add to menu   B: Back"
-                            : "A: Launch   X: Add to menu   B: Back");
+        if (ent) m_gfx->Text(FontSize::Small, gfx::Gfx::Width - 60 - m_gfx->TextWidth(FontSize::Small, pos), 86, t.dim, pos);
+        else     LkSub(pos);
+        if (m_hb_donor) DrawHint({ {{"a"}, "Run as app"}, {{"y"}, "Applet mode"}, {{"x"}, "Add to menu"}, {{"b"}, "Back"} });
+        else            DrawHint({ {{"a"}, "Launch"}, {{"x"}, "Add to menu"}, {{"b"}, "Back"} });
     }
     // Widgets submenu drawing
     void Menu::DrawWidgets() {
-        const Theme &t = m_theme.Current();
         DrawTopBar("Widgets");
 
         const int n = m_widgets.Count();
         if (n == 0) {
-            m_gfx->TextCentered(FontSize::Normal, gfx::Gfx::Width / 2, 320, t.dim,
-                                T("No widgets found"));
-            m_gfx->TextCentered(FontSize::Small, gfx::Gfx::Width / 2, 372, t.dim,
-                                T("Drop .lua widgets in sdmc:/slaunch/widgets/"));
+            LkNotice(T("No widgets found"), T("Drop .lua widgets in sdmc:/slaunch/widgets/"));
             DrawHint({ {{"b"}, "Back"} });
             return;
         }
@@ -3520,14 +3543,12 @@ namespace sl::menu::ui {
         DrawHint({ {{"left","right"}, "On/Off"}, {{"a"}, "Configure"}, {{"b"}, "Back"} });
     }
     void Menu::DrawWidgetOptions() {
-        const Theme &t = m_theme.Current();
         widgets::IWidget *w = m_widgets.At(m_widget_sel);
         DrawTopBar(w ? w->Name().c_str() : "Widget");   // DrawTopBar translates
 
         const int n = w ? w->OptionCount() : 0;
         if (n == 0) {
-            m_gfx->TextCentered(FontSize::Normal, gfx::Gfx::Width / 2, 340, t.dim,
-                                T("This widget has no options"));
+            LkNotice(T("This widget has no options"));
             DrawHint({ {{"b"}, "Back"} });
             return;
         }
@@ -3564,7 +3585,6 @@ namespace sl::menu::ui {
             DrawHint({ {{"a"}, "Apply"}, {{"b"}, "Back"} });
     }
     void Menu::DrawEditor() {
-        const Theme &t = m_theme.Current(); // the edited theme, shown live
         if (!m_theme.IsCustom(m_editing_theme)) return;
         Theme &c = m_theme.CustomAt(m_editing_theme);
         DrawTopBar(c.name);
@@ -3627,148 +3647,42 @@ namespace sl::menu::ui {
             default: break;   // Ribbon and Ribbon glow keep the wave labels
         }
 
-        // Build the visible row list (the six are hidden when bg has no knobs).
-        int vis_ids[EF_Count];
-        int vis_n = 0;
-        int cursor_vis = 0;
-        for (int i = 0; i < EF_Count; i++) {
-            if (IsRibbonRow(i) && !StyleHasParams(c.background_style))
-                continue;
-            if (i == EF_FxX && !StyleHasFxX(c.background_style))
-                continue;
-            if (i == EF_FxCam && !StyleHasFxCam(c.background_style))
-                continue;
-            if (IsFxColourRow(i) && !StyleHasParams(c.background_style))
-                continue;
-            if (IsBlurRadiusRow(i) && !c.wallpaper_blur)
-                continue;
-            if (i == m_edit_cursor) cursor_vis = vis_n;
-            vis_ids[vis_n++] = i;
-        }
-
-        // Smooth scroll
-        m_edit_scroll += (cursor_vis - m_edit_scroll) * 0.30f;
-        if (std::abs(cursor_vis - m_edit_scroll) < 0.01f) m_edit_scroll = (float)cursor_vis;
-
-        const int center_y = 360, spacing = 48, span = 7;
-        for (int off = -span; off <= span; off++) {
-            const int vi = (int)lroundf(m_edit_scroll) + off;
-            if (vi < 0 || vi >= vis_n) continue;
-
-            const int i    = vis_ids[vi];
-            const float vdist = std::abs((float)vi - m_edit_scroll);
-            const bool big   = vdist < 0.5f;
-            const FontSize fs = big ? FontSize::Large : FontSize::Normal;
-            const Uint8 alpha = (Uint8)std::max(24.0f, 255.0f - vdist * 52.0f);
-            const int lh = m_gfx->LineHeight(fs);
-            const int y  = center_y + (int)((vi - m_edit_scroll) * spacing) - lh / 2;
-            if (y < 90 || y > kHintY - 30) continue;
-
-            const bool sel = (i == m_edit_cursor);
-            // Blur cannot apply to a playing video (see EnsureWallpaper) -
-            // the row stays in the list (so the user's saved choice is not
-            // hidden), but greys out to show it is not doing anything.
-            const bool blur_disabled = (i == EF_WallpaperBlur) && IsVideoPath(c.wallpaper);
-            const SDL_Color rc = (i == EF_Delete) ? WithAlpha(SDL_Color{235, 90, 90, 255}, alpha)
-                                : blur_disabled    ? WithAlpha(t.dim, alpha)
-                                                  : WithAlpha(sel ? t.accent : t.fg, alpha);
-            m_gfx->Text(fs, kListX, y, rc, labels[i]);
-
-            // Value column
-            const int vx = 720;
+        std::vector<std::string> names, values;
+        int at = 0;
+        m_row_marks.clear();
+        for (int i : EditorRows()) {
+            if (i == m_edit_cursor) at = (int)names.size();
+            RowMark mk;
+            char v[32] = "";
+            std::string value;
             if (SDL_Color *col = EditorColor(c, i)) {
-                m_gfx->FillRect(vx, y + (lh - 32) / 2, 60, 32, *col);
-                char hex[16];
-                snprintf(hex, sizeof(hex), "#%02X%02X%02X", col->r, col->g, col->b);
-                m_gfx->Text(FontSize::Small, vx + 78, y + 4, WithAlpha(t.dim, alpha), hex);
+                mk.swatch = true;
+                mk.col = *col;
+                snprintf(v, sizeof(v), "#%02X%02X%02X", col->r, col->g, col->b);
             } else if (i == EF_Background) {
-                const char *bg = c.background_style == BackgroundStyle_Shader && c.shader[0]
-                               ? c.shader : BackgroundName(c.background_style);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), bg);
+                value = c.background_style == BackgroundStyle_Shader && c.shader[0] ? c.shader : BackgroundName(c.background_style);
             } else if (i == EF_Wallpaper) {
-                const char *wp_label;
-                if (c.wallpaper[0]) {
-                    const char *slash = strrchr(c.wallpaper, '/');
-                    wp_label = slash ? slash + 1 : c.wallpaper;
-                } else {
-                    wp_label = T("(none)");
-                }
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), wp_label);
+                const char *slash = strrchr(c.wallpaper, '/');
+                value = !c.wallpaper[0] ? T("(none)") : slash ? slash + 1 : c.wallpaper;
             } else if (i == EF_WallpaperDim || i == EF_WallpaperBlur || i == EF_WallpaperSnow) {
-                // Show On/Off toggle. A disabled Blur row shows its saved
-                // value (not forced Off) dimmed, same as its label above.
-                int val = (i == EF_WallpaperDim) ? c.wallpaper_dim
-                       : (i == EF_WallpaperBlur) ? c.wallpaper_blur
-                       : c.wallpaper_snow;
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(blur_disabled ? t.dim : t.fg, alpha),
-                            val ? T("On") : T("Off"));
-            } else if (i == EF_WallpaperBlurRadius) {
-                char val[16];
-                snprintf(val, sizeof(val), "%d", c.wallpaper_blur_radius);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), val);
-                m_gfx->Text(FontSize::Small, vx + 40, y + 4, WithAlpha(t.dim, alpha), ">");
-            } else if (i == EF_IconBgAlpha) {
-                // Shown as a percentage and previewed as a swatch of the plate
-                // colour at that opacity over the live background, so the effect
-                // is visible without leaving the editor.
-                char val[16];
-                snprintf(val, sizeof(val), "%d%%", (c.icon_bg_alpha * 100 + 127) / 255);
-                m_gfx->FillRect(vx, y + (lh - 32) / 2, 60, 32,
-                                WithAlpha(c.icon_bg, (Uint8)c.icon_bg_alpha));
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Small, vx + 78, y + 4, WithAlpha(t.dim, alpha), val);
-            } else if (i == EF_FxCam) {
-                char val[16];
-                snprintf(val, sizeof(val), "%d%%", c.Fx().cam);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), val);
-                m_gfx->Text(FontSize::Small, vx + 40, y + 4, WithAlpha(t.dim, alpha), ">");
-            } else if (i == EF_FxX) {
-                char val[16];
-                snprintf(val, sizeof(val), "%d%%", c.Fx().x);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), val);
-                m_gfx->Text(FontSize::Small, vx + 40, y + 4, WithAlpha(t.dim, alpha), ">");
-            } else if (i == EF_RibbonLines) {
-                char val[16];
-                snprintf(val, sizeof(val), "%d", c.Fx().lines);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), val);
-                m_gfx->Text(FontSize::Small, vx + 40, y + 4, WithAlpha(t.dim, alpha), ">");
-            } else if (i == EF_RibbonThickness) {
-                char val[16];
-                snprintf(val, sizeof(val), "%d", c.Fx().thickness);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), val);
-                m_gfx->Text(FontSize::Small, vx + 40, y + 4, WithAlpha(t.dim, alpha), ">");
-            } else if (i == EF_RibbonAmplitude) {
-                char val[16];
-                snprintf(val, sizeof(val), "%d", c.Fx().amplitude);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), val);
-                m_gfx->Text(FontSize::Small, vx + 40, y + 4, WithAlpha(t.dim, alpha), ">");
-            } else if (i == EF_RibbonSeed) {
-                char val[16];
-                snprintf(val, sizeof(val), "%d", c.Fx().seed);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), val);
-                m_gfx->Text(FontSize::Small, vx + 40, y + 4, WithAlpha(t.dim, alpha), ">");
-            } else if (i == EF_RibbonLayers) {
-                char val[16];
-                snprintf(val, sizeof(val), "%d", c.Fx().layers);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), val);
-                m_gfx->Text(FontSize::Small, vx + 40, y + 4, WithAlpha(t.dim, alpha), ">");
-            } else if (i == EF_RibbonYCenter) {
-                char val[16];
-                snprintf(val, sizeof(val), "%d", c.Fx().y);
-                m_gfx->Text(FontSize::Small, vx - 40, y + 4, WithAlpha(t.dim, alpha), "<");
-                m_gfx->Text(FontSize::Normal, vx, y, WithAlpha(t.fg, alpha), val);
-                m_gfx->Text(FontSize::Small, vx + 40, y + 4, WithAlpha(t.dim, alpha), ">");
+                const int on = i == EF_WallpaperDim ? c.wallpaper_dim : i == EF_WallpaperBlur ? c.wallpaper_blur : c.wallpaper_snow;
+                value = on ? T("On") : T("Off");
+                // A playing video cannot be blurred (see EnsureWallpaper): the row
+                // keeps the saved choice, and shows it is not doing anything.
+                mk.off = i == EF_WallpaperBlur && IsVideoPath(c.wallpaper);
+            } else if (i == EF_IconBgAlpha) {   // the plate's colour, as solid as it is set
+                mk.swatch = true;
+                mk.col = WithAlpha(c.icon_bg, (Uint8)c.icon_bg_alpha);
+                snprintf(v, sizeof(v), "%d%%", (c.icon_bg_alpha * 100 + 127) / 255);
+            } else if (const EditorNumber num = EditorNumberOf(c, i); num.value) {
+                snprintf(v, sizeof(v), "%d%s", *num.value, num.unit);
             }
+            mk.danger = i == EF_Delete;
+            names.push_back(labels[i]);
+            values.push_back(v[0] ? std::string(v) : value);
+            m_row_marks.push_back(mk);
         }
+        DrawCarousel(names, values, at, m_edit_scroll);
 
         // Contextual hint for the current row.
         if (m_edit_cursor == EF_Background)
@@ -3777,11 +3691,10 @@ namespace sl::menu::ui {
             DrawHint({ {{"up","down"}, "Row"}, {{"left","right"}, "Choose photo overlay"}, {{"b"}, "Save & back"} });
         else if (m_edit_cursor == EF_WallpaperBlur && IsVideoPath(c.wallpaper))
             DrawHint("Blur is not available for video wallpapers   B: Back");
-        else if (IsEffectRow(m_edit_cursor))
-            DrawHint({ {{"up","down"}, "Row"}, {{"left","right","a"}, "Toggle effect"},
-                      {{"left","right"}, "Adjust value"}, {{"b"}, "Save & back"} });
-        else if (IsRibbonRow(m_edit_cursor))
+        else if (EditorNumberOf(c, m_edit_cursor).value)
             DrawHint({ {{"up","down"}, "Row"}, {{"left","right"}, "Adjust value"}, {{"b"}, "Save & back"} });
+        else if (IsEffectRow(m_edit_cursor))
+            DrawHint({ {{"up","down"}, "Row"}, {{"left","right","a"}, "Toggle effect"}, {{"b"}, "Save & back"} });
         else if (m_edit_cursor == EF_Save)
             DrawHint({ {{"up","down"}, "Row"}, {{"a"}, "Save & apply"}, {{"b"}, "Save & back"} });
         else if (m_edit_cursor == EF_Rename)
@@ -3791,42 +3704,38 @@ namespace sl::menu::ui {
         else
             DrawHint({ {{"up","down"}, "Row"}, {{"a"}, "Edit color"}, {{"b"}, "Save & back"} });
     }
+    // The sliders in the layout's look. A theme's colour is picked beside the
+    // theme (SplitView), so its own text may be any colour meanwhile.
     void Menu::DrawColorPicker() {
         if (!m_pick_target) return;
-        const int cx = gfx::Gfx::Width / 2;
+        DrawTopBar("Color");
+        const int tx = PickerX(), tw = 520, sy = kPickSlidersY, rh = kPickSliderH;
+        LkSheet({ tx - 90, 128, tw + 200, 456 });
 
-        // Fixed, always-readable chrome (independent of the Color being edited).
-        const SDL_Color white{240, 240, 240, 255}, dim{150, 150, 155, 255},
-                        accent{90, 200, 255, 255}, track{50, 50, 58, 255};
-        m_gfx->FillRect(0, 0, gfx::Gfx::Width, gfx::Gfx::Height, SDL_Color{12, 12, 16, 255});
-
-        m_gfx->TextCentered(FontSize::Title, cx, 70, white, T("Color"));
-
-        // Live swatch + hex.
-        m_gfx->FillRect(cx - 130, 150, 260, 110, *m_pick_target);
+        // The colour, and its number.
+        m_gfx->FillRect(tx, 150, tw, 110, *m_pick_target);
+        LkOutline({ tx - 1, 149, tw + 2, 112 }, 1, WithAlpha(LkInk(false), 120));
         char hex[16];
-        snprintf(hex, sizeof(hex), "#%02X%02X%02X",
-                 m_pick_target->r, m_pick_target->g, m_pick_target->b);
-        m_gfx->TextCentered(FontSize::Large, cx, 280, white, hex);
+        snprintf(hex, sizeof(hex), "#%02X%02X%02X", m_pick_target->r, m_pick_target->g, m_pick_target->b);
+        m_gfx->TextCentered(FontSize::Large, tx + tw / 2, 276, LkInk(false), hex);
 
         const char *names[3] = { "R", "G", "B" };
         const Uint8 vals[3]  = { m_pick_target->r, m_pick_target->g, m_pick_target->b };
         const SDL_Color chc[3] = {{255,90,90,255},{90,220,110,255},{100,150,255,255}};
-
-        const int tx = cx - 300, tw = 520, sy = 360, rh = 68;
         for (int i = 0; i < 3; i++) {
             const bool sel = (i == m_pick_channel);
             const int  y   = sy + i * rh;
-            m_gfx->Text(FontSize::Large, tx - 60, y - 8, sel ? accent : white, names[i]);
-            m_gfx->FillRect(tx, y, tw, 10, track);
+            const SDL_Rect row{ tx - 74, y - 24, tw + 168, 58 };
+            if (sel) LkPick(row); else LkPlate(row);
+            const SDL_Color ink = LkInk(sel);
+            m_gfx->Text(FontSize::Large, tx - 56, y + 5 - m_gfx->LineHeight(FontSize::Large) / 2, ink, names[i]);
+            m_gfx->FillRect(tx, y, tw, 10, SDL_Color{ 40, 40, 46, 255 });
             m_gfx->FillRect(tx, y, tw * vals[i] / 255, 10, chc[i]);
-            m_gfx->FillRect(tx + tw * vals[i] / 255 - 5, y - 8, 10, 26, sel ? accent : white);
+            m_gfx->FillRect(tx + tw * vals[i] / 255 - 5, y - 8, 10, 26, ink);
             char vb[8]; snprintf(vb, sizeof(vb), "%d", vals[i]);
-            m_gfx->Text(FontSize::Normal, tx + tw + 30, y - 10, sel ? accent : white, vb);
+            m_gfx->Text(FontSize::Normal, tx + tw + 28, y + 5 - m_gfx->LineHeight(FontSize::Normal) / 2, ink, vb);
         }
-
-        m_gfx->TextCentered(FontSize::Small, cx, kHintY, dim,
-            "A: Done   B: Cancel");
+        DrawHint({ {{"up","down"}, "Choose"}, {{"left","right"}, "Adjust"}, {{"a"}, "Done"}, {{"b"}, "Cancel"} });
     }
     void Menu::DrawFonts() {
         const Theme &t = m_theme.Current();
@@ -3841,11 +3750,24 @@ namespace sl::menu::ui {
         }
         DrawCarousel(labels, values, m_font_cursor, m_sub_scroll);
 
-        // Live preview of the highlighted font, drawn IN that font at the bottom.
+        // Live preview of the highlighted font, drawn IN that font under the list.
         EnsurePreviewFont(m_font_cursor);
+        const Look look = MenuLook();
+        const bool sheet = look == Look::Blades || look == Look::NXE;
+        int x, right;
+        LkSpan(x, right);
+        if (look == Look::Metro) x = 247;
+        if (look == Look::List)  x = kListX;
+        if (look == Look::XMB)   x = kXmbAnchorX - kXmbIcon / 2 + kXmbLabelLeft;   // DrawCarouselXmb's words
+        if (LkPage().rows)       x = LkPage().x + 20;
+        const int y = sheet ? 566 : look == Look::Metro ? 548 : 590;
+        if (sheet) { LkSheet({ x, y, 820, 64 }); x += 20; }
         m_gfx->UseDefaultFont(false);
-        m_gfx->TextCentered(FontSize::Large, gfx::Gfx::Width / 2, kHintY - 66, t.fg,
-                            "The quick brown fox 0123");
+        m_gfx->SetLayoutFont(nullptr);   // not the layout's letters: these
+        const int ty = y + (64 - m_gfx->LineHeight(FontSize::Large)) / 2;
+        const bool mid = LkMiddle(), end = look == Look::List && m_align == TextAlign::Right;
+        TextAligned(FontSize::Large, mid ? gfx::Gfx::Width / 2 : end ? gfx::Gfx::Width - kListX : x, ty,
+                    sheet ? LkInk(false) : t.fg, "The quick brown fox 0123", mid ? 0 : end ? 1 : -1);
         m_gfx->UseDefaultFont(true);
 
         DrawHint({ {{"up","down"}, "Preview"}, {{"a"}, "Apply"}, {{"b"}, "Back"} });
@@ -3853,14 +3775,45 @@ namespace sl::menu::ui {
     void Menu::DrawKeyboard() {
         const Theme &t = m_theme.Current();
         const int cx = gfx::Gfx::Width / 2;
-        DrawTopBar("Rename");
+        const char *title = "Rename";
+        switch (m_kb_purpose) {
+            case sl::smi::Kb_Search:        title = "Search"; break;
+            case sl::smi::Kb_ThemeName:     title = "Theme name"; break;
+            case sl::smi::Kb_WidgetOption:  title = "Widget option"; break;
+            case sl::smi::Kb_SteamGridKey:  title = "SteamGridDB key"; break;
+            case sl::smi::Kb_NewFolder:     title = "New folder"; break;
+            case sl::smi::Kb_CollNew:       title = "New collection"; break;
+            case sl::smi::Kb_CollRename:    title = "Rename collection"; break;
+            case sl::smi::Kb_DiscordMessage: title = "Message"; break;
+            case sl::smi::Kb_DiscordToken:  title = "Discord token"; break;
+            default: break;
+        }
+        DrawTopBar(title);
 
         // Current text in an input box.
-        m_gfx->FillRect(cx - 400, 130, 800, 60, WithAlpha(t.fg, 24));
-        m_gfx->FillRect(cx - 400, 186, 800, 3, t.accent);
+        const bool ent = EntropyUi();
+        LkSheet({ cx - 484, 112, 968, 474 });
+        if (ent) {
+            m_gfx->FillRect(cx - 400, 130, 800, 60, WithAlpha(t.fg, 24));
+            m_gfx->FillRect(cx - 400, 186, 800, 3, t.accent);
+        } else LkField({ cx - 400, 130, 800, 60 });
+        // The end of a long text, where the typing is.
         std::string shown = m_kb_text.empty() ? T("(empty)") : m_kb_text;
-        m_gfx->Text(FontSize::Large, cx - 384, 142,
-                    m_kb_text.empty() ? t.dim : t.fg, shown.c_str());
+        if (m_gfx->TextWidth(FontSize::Large, shown.c_str()) > 768) {
+            size_t from = 0;
+            while (from < shown.size() && m_gfx->TextWidth(FontSize::Large, ("..." + shown.substr(from)).c_str()) > 768) {
+                from++;
+                while (from < shown.size() && ((unsigned char)shown[from] & 0xC0) == 0x80) from++;
+            }
+            shown = "..." + shown.substr(from);
+        }
+        if (ent) {   // a prompt: the caret says it is empty
+            if (m_kb_text.empty()) shown.clear();
+            EntText(cx - 384, 146, t.title, shown, 28);
+            EntCaret(cx - 384 + EntWidth(shown, 28), 146, 28);
+        } else
+            m_gfx->Text(FontSize::Large, cx - 384, 130 + (60 - m_gfx->LineHeight(FontSize::Large)) / 2,
+                        LkFieldInk(m_kb_text.empty()), shown.c_str());
 
         // Key grid.
         const int top = 250, rowH = 66, keyW = 66, cxKeys = cx;
@@ -3872,11 +3825,11 @@ namespace sl::menu::ui {
             for (int c = 0; c < n; c++) {
                 const bool sel = (m_kb_row == r && m_kb_col == c);
                 const int kx = x0 + c * keyW;
-                if (sel) m_gfx->FillRect(kx + 4, y - 4, keyW - 8, rowH - 10, WithAlpha(t.accent, 70));
                 char ch = kKbRows[r][c];
                 if (m_kb_upper && ch >= 'a' && ch <= 'z') ch = (char)(ch - 'a' + 'A');
                 char s[2] = { ch, 0 };
-                m_gfx->Text(FontSize::Large, kx + keyW / 2 - 8, y, sel ? t.accent : t.fg, s);
+                if (ent) { EntKey(kx + 6, y - 4, keyW - 12, rowH - 12, s, sel, false); continue; }
+                LkKey({ kx + 4, y - 4, keyW - 8, rowH - 10 }, s, sel, false, false);
             }
         }
 
@@ -3887,25 +3840,37 @@ namespace sl::menu::ui {
         for (int c = 0; c < kKbSpecialCols; c++) {
             const bool sel = (m_kb_row == kKbSpecialRow && m_kb_col == c);
             const int kx = x0 + c * (sw + gap);
-            SDL_Color fill = (c == 0 && m_kb_upper) ? t.accent : t.fg;
-            m_gfx->FillRect(kx, y - 4, sw, rowH - 12, WithAlpha(fill, sel ? 90 : 26));
-            m_gfx->TextCentered(FontSize::Normal, kx + sw / 2, y + 4,
-                                sel ? t.accent : t.fg, T(kKbSpecial[c]));
+            if (ent) { EntKey(kx, y - 4, sw, rowH - 12, T(kKbSpecial[c]), sel, c == 0 && m_kb_upper); continue; }
+            LkKey({ kx, y - 4, sw, rowH - 12 }, T(kKbSpecial[c]), sel, c == 0 && m_kb_upper, true);
         }
 
         DrawHint({ {{"a"}, "Type"}, {{"x"}, "Shift"}, {{"y"}, "Backspace"}, {{"plus"}, "Done"}, {{"b"}, "Cancel"} });
     }
     void Menu::DrawDialog() {
+        PopupBegin();
         if (m_ui_mode == UiMode::Metro) { DrawMetroDialog(); return; }
         if (BladesUi()) { DrawBladesDialog(); return; }
         if (NxeUi())    { DrawNxeDialog(); return; }
+        if (EntropyUi()) { DrawEntropyDialog(); return; }
+        const bool xmb = m_ui_mode == UiMode::XMB, deck = m_ui_mode == UiMode::Deck;
+        // One button explains itself, and a hint would only land on top of
+        // the layout's own hint row.
+        auto legend = [&] {
+            if (DialogIsNotice()) return;
+            m_dialog_legend = true;
+            if (LineUi()) DrawHint({ {{"left","right"}, "Choose"}, {{"a"}, "Confirm"}, {{"b"}, "Cancel"} });
+            else          DrawHint({ {{"up","down"}, "Choose"}, {{"a"}, "Confirm"}, {{"b"}, "Cancel"} });
+            m_dialog_legend = false;
+        };
+        if (!xmb && !deck) { LkDialog(); legend(); return; }
         const Theme &t = m_theme.Current();
         // Dim the whole screen, then draw a centered box.
         m_gfx->FillRect(0, 0, gfx::Gfx::Width, gfx::Gfx::Height, SDL_Color{0,0,0,150});
         int cx = gfx::Gfx::Width / 2;
         // The note wraps; the box grows to fit it, and is as wide as its heading.
-        const char *title = m_dialog_title.empty() ? T("Close running application?") : m_dialog_title.c_str();
-        const int bw = std::max(640, m_gfx->TextWidth(FontSize::Large, title) + 80);
+        const std::string title = Ellipsize(m_dialog_title.empty() ? std::string(T("Close running application?")) : m_dialog_title,
+                                            gfx::Gfx::Width - 160, FontSize::Large);
+        const int bw = std::max(640, m_gfx->TextWidth(FontSize::Large, title.c_str()) + 80);
         const auto note = m_dialog_note.empty() ? std::vector<std::string>()
                         : WrapText(FontSize::Small, m_dialog_note, bw - 60);
         const int nlh = m_gfx->LineHeight(FontSize::Small) + 4;
@@ -3914,27 +3879,21 @@ namespace sl::menu::ui {
         int bh = 276 + std::max(0, noteH - nlh) - (2 - nopts) * 48;
         int bx = cx - bw / 2, by = gfx::Gfx::Height / 2 - bh / 2;
         // In the layout's own look (see DrawOptions): XMB a smoked band across
-        // the screen, Deck a frosted panel, the rest a card.
-        const bool xmb = m_ui_mode == UiMode::XMB, deck = m_ui_mode == UiMode::Deck;
+        // the screen, Deck a frosted panel.
         const SDL_Color white{ 255, 255, 255, 255 };
         if (xmb) {
             m_gfx->FillRect(0, by, gfx::Gfx::Width, bh, SDL_Color{ 12, 12, 16, 225 });
             m_gfx->FillRect(0, by, gfx::Gfx::Width, 1, SDL_Color{ 255, 255, 255, 70 });
             m_gfx->FillRect(0, by + bh - 1, gfx::Gfx::Width, 1, SDL_Color{ 255, 255, 255, 70 });
-        } else if (deck) {
+        } else {
             m_gfx->DrawSceneBlurred(bx, by, bw, bh, 10);
             m_gfx->FillRect(bx, by, bw, bh, WithAlpha(t.bg_top, 215));
             m_gfx->FillRect(bx, by, bw, 3, t.accent);
-        } else {
-            const SDL_Color fill{ (Uint8)((t.bg_top.r + t.bg_bottom.r) / 2), (Uint8)((t.bg_top.g + t.bg_bottom.g) / 2),
-                                  (Uint8)((t.bg_top.b + t.bg_bottom.b) / 2), 248 };
-            PanelCard((float)bx, (float)by, (float)bw, (float)bh, 18.0f, 26.0f, fill);
-            PanelCard(cx - 40.0f, by + 12.0f, 80.0f, 4.0f, 2.0f, 0.0f, t.accent);
         }
 
         // Power prompts set their own heading (and sometimes a warning line); the
         // launch/close dialogs are always about the running game.
-        m_gfx->TextCentered(FontSize::Large, cx, by + 40, xmb ? white : t.title, title);
+        m_gfx->TextCentered(FontSize::Large, cx, by + 40, xmb ? white : t.title, title.c_str());
         for (size_t l = 0; l < note.size(); l++)
             m_gfx->TextCentered(FontSize::Small, cx, by + 88 + (int)l * nlh,
                                 xmb ? SDL_Color{ 170, 170, 170, 255 } : t.dim, note[l].c_str());
@@ -3944,24 +3903,21 @@ namespace sl::menu::ui {
         for (int i = 0; i < nopts; i++) {
             bool sel = (i == m_dialog_cursor);
             int y = by + 136 + std::max(0, noteH - nlh) + i * 48;
+            PopupRow(i, bx, y - 6, bw, 48);
             if (sel) {
                 if (xmb) {
                     m_gfx->FillRect(cx - 120, y - 4, 240, 42, SDL_Color{ 255, 255, 255, 26 });
                     m_gfx->FillRect(cx - 120, y - 4, 240, 1, SDL_Color{ 255, 255, 255, 80 });
                     m_gfx->FillRect(cx - 120, y + 37, 240, 1, SDL_Color{ 255, 255, 255, 80 });
-                } else if (deck) {
+                } else {
                     m_gfx->FillRect(cx - 120, y - 4, 240, 42, WithAlpha(t.accent, 60));
                     m_gfx->FillRect(cx - 120, y - 4, 4, 42, t.accent);
-                } else {
-                    PanelCard(cx - 110.0f, y - 4.0f, 220.0f, 42.0f, 10.0f, 0.0f, WithAlpha(t.accent, 70));
                 }
             }
             m_gfx->TextCentered(FontSize::Normal, cx, y,
                                 xmb ? (sel ? white : SDL_Color{ 150, 150, 150, 255 }) : sel ? t.title : t.fg, opts[i]);
         }
-        // One button explains itself, and a hint would only land on top of
-        // the layout's own hint row.
-        if (nopts == 2) DrawHint({ {{"up","down"}, "Choose"}, {{"a"}, "Confirm"}, {{"b"}, "Cancel"} });
+        legend();
     }
 
     // system modules

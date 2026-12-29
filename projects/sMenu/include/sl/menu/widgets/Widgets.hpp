@@ -23,7 +23,7 @@ namespace sl::menu::widgets {
 
         // Access for the Theming > Widgets submenu.
         int      Count() const { return (int)m_widgets.size(); }
-        IWidget *At(int i) {
+        IWidget *At(int i) const {
             return (i >= 0 && i < (int)m_widgets.size()) ? m_widgets[i].get() : nullptr;
         }
 

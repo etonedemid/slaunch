@@ -1,0 +1,6 @@
+name = "Catppuccin Latte"
+accent = "#1e66f5"
+background = "#eff1f5"
+foreground = "#4c4f69"
+red = "#d20f39"
+sky = "#eff1f5 #e2e6ee #cfd5e3 #aab8dc #7f9cec #1e66f5 #8839ef #3c2a78"

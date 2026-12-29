@@ -81,7 +81,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 
 APP_TITLE   := sMenu
 APP_AUTHOR  := etonedemid
-APP_VERSION := 2.6.0
+APP_VERSION := 2.6.1
 
 #---------------------------------------------------------------------------------
 ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
@@ -227,7 +227,8 @@ $(BUILD)/sCommon/%.o: ../../libs/sCommon/source/sl/os/%.cpp | $(BUILD)
 # The effects' SPIR-V, made from the GLSL literals in these sources (see the
 # script). Gfx.o is the only user.
 ifeq ($(VULKAN),1)
-FX_SOURCES := source/sl/menu/gfx/Gfx.cpp source/sl/menu/ui/Menu_Internal.hpp source/sl/menu/ui/Menu.cpp
+FX_SOURCES := source/sl/menu/gfx/Gfx.cpp source/sl/menu/ui/Menu_Internal.hpp source/sl/menu/ui/Menu.cpp \
+              source/sl/menu/ui/Menu_Deck.cpp source/sl/menu/ui/Menu_Metro.cpp
 $(BUILD)/fx_spirv.h: scripts/fx-spirv.py $(FX_SOURCES) | $(BUILD)
 	@python3 scripts/fx-spirv.py $@ $(FX_SOURCES)
 $(BUILD)/source/sl/menu/gfx/Gfx.o: $(BUILD)/fx_spirv.h

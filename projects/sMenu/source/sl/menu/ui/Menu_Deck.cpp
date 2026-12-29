@@ -239,7 +239,10 @@ void main() {
             const MenuItem &it  = m_items[row[i]];
             const bool      sel = (row[i] == m_cursor);
 
-            m_gfx->FillRect(x, kDeckRowY, w, kDeckRowH, WithAlpha(t.bg_bottom, 235));
+            // Launching: it is on its way up (LaunchCapsule), and its place here empty.
+            const bool away = sel && Launching();
+            if (!away) m_gfx->FillRect(x, kDeckRowY, w, kDeckRowH, WithAlpha(t.bg_bottom, 235));
+            const SDL_Rect capsule{ x, kDeckRowY, w, kDeckRowH };
 
             if (i == 0) {
                 // Wide art for the wide tile: hero key art first - it is a
@@ -254,30 +257,36 @@ void main() {
                     wide = fs.a ? fs.a : fs.b;
                 }
                 if (wide) {
-                    m_gfx->DrawImage(wide, x, kDeckRowY, w, kDeckRowH, 255);
+                    if (sel) LaunchMark(capsule, wide);
+                    if (!away) m_gfx->DrawImage(wide, x, kDeckRowY, w, kDeckRowH, 255);
                 } else if (SDL_Texture *cov = FlowCover(it)) {
                     // No banner: the cover over a blurred, darkened copy of
                     // itself, the way Steam fills a capsule it has no art for.
-                    if (SDL_Texture *fill = DeckHeroFill(it, cov)) {
+                    if (SDL_Texture *fill = away ? nullptr : DeckHeroFill(it, cov)) {
                         m_gfx->DrawImage(fill, x, kDeckRowY, w, kDeckRowH, 255);
                         m_gfx->FillRect(x, kDeckRowY, w, kDeckRowH, WithAlpha(t.bg_bottom, 90));
                     }
                     const int cw = (kDeckRowH * 2) / 3;
-                    m_gfx->DrawImage(cov, x + (w - cw) / 2, kDeckRowY, cw, kDeckRowH, 255);
+                    if (sel) LaunchMark({ x + (w - cw) / 2, kDeckRowY, cw, kDeckRowH }, cov);
+                    if (!away) m_gfx->DrawImage(cov, x + (w - cw) / 2, kDeckRowY, cw, kDeckRowH, 255);
                 } else {
                     const int sq = kDeckRowH - 96;
-                    DrawAppTile(it, x + (w - sq) / 2, kDeckRowY + 48, sq, false, 255);
+                    if (sel) LaunchMark({ x + (w - sq) / 2, kDeckRowY + 48, sq, sq });
+                    if (!away) DrawAppTile(it, x + (w - sq) / 2, kDeckRowY + 48, sq, false, 255);
                 }
             } else if (SDL_Texture *cov = FlowCover(it)) {
-                m_gfx->DrawImage(cov, x, kDeckRowY, w, kDeckRowH, sel ? 255 : 235);
+                if (sel) LaunchMark(capsule, cov);
+                if (!away) m_gfx->DrawImage(cov, x, kDeckRowY, w, kDeckRowH, sel ? 255 : 235);
             } else {
                 // No box art: the square icon, centred on the tile at a size it
                 // was drawn for. Blown up to the full tile it reads as a broken
                 // image rather than as a title waiting for its cover.
                 const int sq = kDeckTileW - 44;
                 const Uint8 a = sel ? 255 : 235;
-                DrawAppTile(it, x + (w - sq) / 2, kDeckRowY + (kDeckRowH - sq) / 2 - 14,
-                            sq, false, a);
+                const SDL_Rect tile{ x + (w - sq) / 2, kDeckRowY + (kDeckRowH - sq) / 2 - 14, sq, sq };
+                if (sel) LaunchMark(tile);
+                if (away) continue;
+                DrawAppTile(it, tile.x, tile.y, sq, false, a);
                 // ...with its name under it, which is the only thing left to
                 // tell one coverless tile from another.
                 const std::string nm = Ellipsize(it.name, w - 16, FontSize::Small);
@@ -286,6 +295,7 @@ void main() {
                                     WithAlpha(t.fg, a), nm.c_str());
             }
 
+            if (away) continue;
             // Suspended game: the same "still running" tag the other layouts use.
             if (it.kind == ItemKind::Game && m_suspended != 0 && it.app_id == m_suspended) {
                 const int tw = m_gfx->TextWidth(FontSize::Small, T("Running")) + 16;
@@ -342,7 +352,7 @@ void main() {
             const int ty = kDeckRowY + kDeckRowH + 50;
             m_gfx->FillTriangle(kDeckRowX + 1, ty, kDeckRowX + 1, ty + 14,
                                 kDeckRowX + 12, ty + 7, t.accent);
-            TextOnline(FontSize::Small, kDeckRowX + 22, ty - 1, t.dim, sub, sel);
+            TextAligned(FontSize::Small, kDeckRowX + 22, ty - 1, t.dim, sub);
         }
 
         // ---- tabs ------------------------------------------------------------
@@ -471,32 +481,10 @@ void main() {
     int Menu::DeckWrapText(const std::string &s, int x, int y, int w,
                            gfx::FontSize fs, SDL_Color c, int max_lines) {
         const int lh = (fs == FontSize::Small) ? 20 : (fs == FontSize::Normal) ? 26 : 32;
-        std::string line;
-        int drawn = 0;
-        size_t i = 0;
-        while (i <= s.size() && drawn < max_lines) {
-            const size_t sp = s.find(' ', i);
-            const std::string word = s.substr(i, (sp == std::string::npos)
-                                                 ? std::string::npos : sp - i);
-            const std::string cand = line.empty() ? word : line + " " + word;
-            if (m_gfx->TextWidth(fs, cand.c_str()) <= w) {
-                line = cand;
-            } else {
-                if (line.empty()) line = cand;      // one word longer than the box
-                const bool last = (drawn == max_lines - 1);
-                m_gfx->Text(fs, x, y + drawn * lh, c,
-                            last ? Ellipsize(line, w, fs).c_str() : line.c_str());
-                drawn++;
-                line = word;
-            }
-            if (sp == std::string::npos) break;
-            i = sp + 1;
-        }
-        if (!line.empty() && drawn < max_lines) {
-            m_gfx->Text(fs, x, y + drawn * lh, c, Ellipsize(line, w, fs).c_str());
-            drawn++;
-        }
-        return drawn;
+        const std::vector<std::string> lines = WrapText(fs, s, w, max_lines);
+        for (size_t i = 0; i < lines.size(); i++)
+            m_gfx->Text(fs, x, y + (int)i * lh, c, Ellipsize(lines[i], w, fs).c_str());
+        return (int)lines.size();
     }
     bool Menu::DeckNav(Btn b, Action &out, u64 &out_app_id) {
         (void)out_app_id;
@@ -692,8 +680,7 @@ void main() {
             const std::string nm = Ellipsize(m_items[list[m_deck_lib_cursor]].name,
                                              gfx::Gfx::Width - 240, FontSize::Normal);
             m_gfx->Text(FontSize::Normal, kDeckLibX, 116, t.fg, nm.c_str());
-            TextOnline(FontSize::Small, gfx::Gfx::Width - kDeckLibX, 120, t.dim,
-                       m_show_counter ? pos : "", m_items[list[m_deck_lib_cursor]], 1);
+            TextAligned(FontSize::Small, gfx::Gfx::Width - kDeckLibX, 120, t.dim, m_show_counter ? pos : "", 1);
         }
 
         // Keep the selected row on screen, then ease toward it.

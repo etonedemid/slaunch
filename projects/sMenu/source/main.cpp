@@ -6,6 +6,7 @@
 #include <sl/menu/dbg/Crash.hpp>
 #include <switch.h>
 #include <SDL3/SDL.h>
+#include <SDL3_image/SDL_image.h>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
@@ -154,14 +155,10 @@ static void DisableAntialiasSetting() {
     const std::string path = menu::cfg::Path("settings.txt");
     FILE *fp = fopen(path.c_str(), "r");
     if (!fp) return;
-    std::string all;
-    char line[192];
-    while (fgets(line, sizeof(line), fp)) {
-        if (strncmp(line, "antialias=", 10) == 0) all += "antialias=0\n";
-        else                                      all += line;
-    }
+    std::string all, line;
+    while (menu::cfg::ReadLine(fp, line)) all += (line.compare(0, 10, "antialias=") == 0 ? "antialias=0" : line) + "\n";
     fclose(fp);
-    if ((fp = fopen(path.c_str(), "w"))) { fwrite(all.data(), 1, all.size(), fp); fclose(fp); }
+    if (menu::cfg::Writer out(path); out) fwrite(all.data(), 1, all.size(), out);
 }
 
 static bool IsFirstRun() {
@@ -574,9 +571,11 @@ static void RecordLaunch(u64 program_id, const char *nro) {
 // stops calling loop() until the menu is back.
 #ifdef SL_QEXT
 static bool g_Suspended = false;
-static void HandOff(u64 game = 0) {
+static bool g_GameUp = false;   // what it went to is a game, not an applet
+static void HandOff(u64 game = 0, bool donor = false) {
     if (g_Suspended) return;
     g_Suspended = true;
+    g_GameUp = game != 0 || donor;
     // Its threads would run on the game's cores: all of it stops, except the
     // gateway when a game's Rich Presence has to stay up.
     if (g_UI) g_UI->DiscordSuspend(game);
@@ -596,7 +595,7 @@ static void PowerReturned(bool &has_suspended, u64 &suspended_id) {
     g_UI->ShowPendingError();
 }
 #else
-static void HandOff(u64 = 0) { g_Running = false; }
+static void HandOff(u64 = 0, bool = false) { g_Running = false; }
 static void PowerReturned(bool &, u64 &) { HandOff(); }
 #endif
 
@@ -604,9 +603,15 @@ static void DispatchAction(Menu::Action action, u64 launch_id,
                            bool &has_suspended, u64 &suspended_id) {
     switch (action) {
         case Menu::Action::LaunchApp:
+            // Vista's icon starts into whichever Vita game is put in place for it.
+            // One of those is never a resume: the menu asks for that by name.
+            if (!menu::hb::vista::Prepare(launch_id, g_UI->VitaGame())) {
+                g_UI->SetStatus("Could not write to the SD card");
+                break;
+            }
             RecordLaunch(launch_id, nullptr);
             menu::audio::SuspendOutput();   // before the game can start (HandOff)
-            if (has_suspended && launch_id == suspended_id)
+            if (has_suspended && launch_id == suspended_id && g_UI->VitaGame().empty())
                 menu::smi::ResumeApp();
             else
                 menu::smi::LaunchApp(launch_id);
@@ -651,7 +656,7 @@ static void DispatchAction(Menu::Action action, u64 launch_id,
             RecordLaunch(g_UI->HomebrewDonor(), g_UI->HomebrewPath().c_str());
             menu::smi::LaunchHomebrewApp(g_UI->HomebrewDonor(), g_UI->HomebrewPath().c_str(),
                                          g_UI->HomebrewArgv().c_str());
-            HandOff();
+            HandOff(0, true);
             break;
         // Sleep is instant and the menu is still there when the console wakes.
         // The other three tear the system down, so - like a game launch - the menu
@@ -1191,24 +1196,30 @@ extern "C" void qext_set_before_home(void (*hook)(void));
 // it brings the menu back with onOpen; this tells onOpen that was why.
 static bool g_HomeFromGame = false;
 
-// The game's last frame, for Metro's Guide, written beside the path and renamed in
-// so it is never half there. Only while the menu keeps the flag file, since the
-// capture costs the HOME press its time.
-static void CaptureHomeFrame() {
-    g_HomeFromGame = true;
+// The game's last frame. For Metro's Guide it is written beside the path and renamed
+// in, so it is never half there, while the menu keeps the flag file; the others get
+// it in memory. Only where it will be shown, since it costs the HOME press its time.
+static SDL_Surface *CaptureHomeFrame() {
     remove(smi::HomeFramePath);
     struct stat st;
-    if (stat(smi::HomeFrameFlag, &st) != 0) return;
+    const bool guide = stat(smi::HomeFrameFlag, &st) == 0;
+    if (!guide && !(g_UI && g_UI->WantsHomeFrame())) return nullptr;
     constexpr size_t kMax = 0x80000;   // what the system's own capture uses
     u8 *buf = (u8 *)malloc(kMax);
-    if (!buf) return;
+    if (!buf) return nullptr;
+    SDL_Surface *frame = nullptr;
     u64 size = 0;
     Result rc = capsscInitialize();
     if (R_SUCCEEDED(rc)) {
         rc = capsscCaptureJpegScreenShot(&size, buf, kMax, ViLayerStack_Screenshot, 100'000'000);
         capsscExit();
     }
-    if (R_SUCCEEDED(rc) && size > 0 && size <= kMax) {
+    if (R_SUCCEEDED(rc) && size > 64 && size <= kMax && !guide) {
+        // Whole, or libjpeg takes the menu down: it begins and ends as a JPEG does.
+        bool whole = false;
+        for (u64 i = size - 64; i + 1 < size; i++) whole = whole || (buf[i] == 0xFF && buf[i + 1] == 0xD9);
+        if (whole && buf[0] == 0xFF && buf[1] == 0xD8) frame = IMG_Load_IO(SDL_IOFromConstMem(buf, size), true);
+    } else if (R_SUCCEEDED(rc) && size > 0 && size <= kMax) {
         static constexpr const char *Tmp = "sdmc:/slaunch/cache/home_frame.tmp";
         if (FILE *fp = fopen(Tmp, "wb")) {
             bool ok = fwrite(buf, 1, size, fp) == size;
@@ -1217,6 +1228,21 @@ static void CaptureHomeFrame() {
         }
     }
     free(buf);
+    return frame;
+}
+// The loader asks for the screen next and runs loop() from then on, but it is some
+// frames, and a look through all the titles, until the screen is the menu's and
+// onOpen comes. The menu has the picture up by then; drawing the home screen first
+// made that flash, with the game over it again after.
+static void OnBeforeHome() {
+    const u64 t0 = armGetSystemTick();
+    g_HomeFromGame = true;
+    SDL_Surface *frame = CaptureHomeFrame();
+    if (!g_Run) { SDL_DestroySurface(frame); return; }
+    BootLog("qext: HOME over a game, its picture %s, %d ms", frame ? "taken" : "not taken",
+            (int)((armGetSystemTick() - t0) * 1000 / armGetSystemTickFreq()));
+    g_UI->SetSuspendedApp(qext_suspended_title());
+    g_UI->HomePressed(frame);
 }
 
 // The browser does not fit in the applet pool next to the menu, and the album,
@@ -1246,7 +1272,7 @@ extern "C" {
 int onBoot(NWindow *win) {
     g_BootTick0 = armGetSystemTick();
     __libnx_init_time();   // the loader does not, and time() is 0 until it runs
-    qext_set_before_home(CaptureHomeFrame);
+    qext_set_before_home(OnBeforeHome);
     menu::qext::CleanUpLeftovers();
     // Services the loader does not open for itself. All refcounted.
     plInitialize(PlServiceType_User);
@@ -1268,7 +1294,9 @@ int loop(void) {
     }
     // Being called at all means the menu is what is on screen. Taking back what
     // HandOff gave up here (not only in onOpen) also covers a launch that failed.
-    if (g_Suspended) {
+    // Not before onOpen after HOME: the game may still have the audio, and opening
+    // it takes long enough to hold up the first picture.
+    if (g_Suspended && !g_HomeFromGame) {
         g_Suspended = false;
         g_UI->DiscordResume();
         if (g_UI->UsbTransfer()) menu::usb::MtpStart();
@@ -1316,6 +1344,8 @@ void onPowerButton(void) { OnSleepRequested(); }
 void onOpen(void) {
     const bool home = g_HomeFromGame;   // taken whatever happens next, so it never goes stale
     g_HomeFromGame = false;
+    const bool game_up = g_GameUp;
+    g_GameUp = false;
     OnSleepFinished();   // the loader has just refreshed its titles; MenuFrame sees any change
     // Asked for while a game had the screen: sSystem ignores that case too, and
     // restarting the moment the user comes back would be a surprise.
@@ -1325,9 +1355,14 @@ void onOpen(void) {
     g_Run->suspended_id  = qext_suspended_title();
     g_Run->has_suspended = g_Run->suspended_id != 0;
     if (g_Run->has_suspended) g_UI->SetSuspendedApp(g_Run->suspended_id);
-    else                      g_UI->ClearSuspendedApp();
+    else {
+        g_UI->ClearSuspendedApp();
+        g_UI->RefreshVita();   // it may have been Vista, installing something
+    }
     g_UI->ShowPendingError();
-    if (home && g_Run->has_suspended) g_UI->OnHomeFromGame();   // not over an error it showed
+    // Neither goes over an error it showed.
+    if (home) g_UI->OnHomeOpen();
+    if (game_up && !g_Run->has_suspended) g_UI->OnGameEnded();
 }
 
 // Our loader patch calls this after onOpen when the console wakes. inGame: a

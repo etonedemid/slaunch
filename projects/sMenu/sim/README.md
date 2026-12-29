@@ -94,9 +94,28 @@ settle. The timing is wall-clock, not frame counts,
 and accounts for the welcome screen on its own - so the same command captures
 the same screen on both builds regardless of frame rate.
 
+It touches the screen too: `@X,Y` taps and `@X,Y:X2,Y2` drags, in the layout's
+1280x720 pixels. `<` and `>` lean the right stick a quarter further each time,
+and `*` takes a picture on the way. `~` presses A with the clock stopped and takes
+a picture every 50 ms, to look at a launch animation.
+
+`g` comes back from the game with HOME and `q` after the game quit; `^` and `%`
+do the same and take a picture every 50 ms, to look at the way back. The game's
+last picture is `slaunch/cache/home_frame.jpg` on the card; without it the menu
+comes out of black. Both need a running game (`--suspended ID`).
+
+`{name}` opens a screen directly, such as `{theming}`, `{options}`, `{ask}`,
+`{files}` or `{lock}`: every screen in every layout takes one line each.
+
+`scripts/random-run.sh` presses, taps and drags at random with no window and no
+sound, and reports crashes. The same seed gives the same input, so what it finds
+can be run again.
+
 `--scale N` renders the same 1280x720 layout into an N-times-larger surface:
 2 gives 2560x1440, 3 gives 3840x2160. This is not an upscale - fonts are
 rasterised at the output resolution, so text is genuinely sharp.
+
+The account picture is `slaunch/avatar.jpg` on the card, a whole baseline JPEG.
 
 Other options: `--user NAME`, `--battery N`, `--charging`, `--offline`,
 `--oobe`, `--suspended ID`, `--sd PATH`, `--settle MS`, `--help`.

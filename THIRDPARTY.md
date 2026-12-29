@@ -52,10 +52,17 @@ See `assets/fonts/ATTRIBUTION.md`, `assets/hbloader/ATTRIBUTION.md`,
 `assets/icons/buttons/ATTRIBUTION.md` for fonts, the hbloader fork, and icon
 pack credits.
 
-## HomeNX: Discord client and Nextendo counts
+## HomeNX: Discord client
 
 `libs/discord` is the Discord client from [HomeNX](https://github.com/ad3333m/homenx)
 (GPL-3.0), which builds on SwitchCord; `libs/discord/README.md` lists the changes. It
 includes yyjson and QR Code generator (both MIT) and `assets/certs`, Mozilla-list root
-certificates. The Nextendo player counts read the same endpoints CardsNX does; that code
-was rewritten, not copied.
+certificates.
+
+## Entropy: the layout of that name
+
+`assets/entropy` comes from Entropy, a Linux desktop by the author of slaunch (MIT): the
+wallpapers, the logo, the icons and the colours of its themes. `scripts/gen-entropy-art.py` makes the folder from an installed Entropy. Its letters are Entropy Mono,
+drawn after Terminus Font, copyright 2020 Dimitar Toshkov Zhekov, SIL Open Font License 1.1
+(`assets/entropy/EntropyMono-OFL.txt`). The Discord icon follows Simple Icons (CC0 1.0); the mark
+belongs to Discord.

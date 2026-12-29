@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace sl::menu::cfg {
 
@@ -67,6 +68,24 @@ namespace sl::menu::cfg {
 
     } // namespace
 
+    // Writer cut off between taking the old file away and putting the new one
+    // in its place (FAT only): the new one is whole, so it goes in now.
+    static void Recover() {
+        std::vector<std::string> left;
+        if (DIR *d = opendir(g_dir.c_str())) {
+            while (dirent *e = readdir(d)) {
+                const size_t n = strlen(e->d_name);
+                if (n > 4 && strcmp(e->d_name + n - 4, ".tmp") == 0) left.push_back(g_dir + "/" + e->d_name);
+            }
+            closedir(d);
+        }
+        for (const std::string &tmp : left) {
+            const std::string path = tmp.substr(0, tmp.size() - 4);
+            if (Exists(path)) remove(tmp.c_str());
+            else              rename(tmp.c_str(), path.c_str());   // fails: there for the next start
+        }
+    }
+
     void SetUser(AccountUid uid) {
         g_uid = uid;
         if (accountUidIsValid(&g_uid)) {
@@ -81,6 +100,7 @@ namespace sl::menu::cfg {
             // from the same place next boot.
             g_dir = std::string(kUsers) + "/default";
         }
+        Recover();
     }
 
     AccountUid User() { return g_uid; }

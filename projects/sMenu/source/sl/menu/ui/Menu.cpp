@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <sl/menu/ui/Search.hpp>
 #include "Menu_Internal.hpp"
 #include <malloc.h>
 #ifndef SL_SIMULATOR
@@ -65,15 +66,15 @@ namespace sl::menu::ui {
             }
             closedir(d);
         }
+        m_icons.SetCustomFn([](u64 id) { return CustomArt(id, "icon"); });
         m_icons.SetPathFn([this](u64 id) {
-            std::string custom = CustomArt(id, "icon");
-            if (!custom.empty()) return custom;
             if (!m_custom_icons.count(id)) return std::string();
             char p[64];
             snprintf(p, sizeof(p), "sdmc:/slaunch/icons_custom/%016llX.jpg", (unsigned long long)id);
             return std::string(p);
         });
         m_hb_icons.Init(gfx, hb::IconDir);
+        m_hb_icons.KeepShape();       // RetroArch's box art is among them
         if (DIR *d = opendir(kHbCustomDir)) {
             while (dirent *e = readdir(d)) {
                 std::string n = e->d_name;
@@ -204,6 +205,7 @@ namespace sl::menu::ui {
         Menu *m = static_cast<Menu *>(self);
         if (!m->m_safe_mode) m->m_widgets.Init();  // curl global init + Lua parse
         m->m_news.Init();                          // whatever news the card holds
+        m->m_vita_scan = hb::vista::Games();       // before the rebuild in PollDeferred
         m->m_deferred_audio = m->m_music.Init();   // mixer + decoders
         // ~1.4 MB of WAV off the SD. Metro has a set of its own if the card
         // holds one (sdmc:/slaunch/sounds/metro), read at start like the rest.
@@ -233,6 +235,8 @@ namespace sl::menu::ui {
         threadWaitForExit(&m_deferred_thread);
         threadClose(&m_deferred_thread);
         m_deferred_joined = true;
+        m_vita = std::move(m_vita_scan);
+        IndexShortcutArt();
 
         // Widget tiles cannot be built until the widgets themselves exist, so
         // the entry list is rebuilt now that they do.
@@ -308,11 +312,6 @@ namespace sl::menu::ui {
             threadClose(&m_info_thread);
             m_info_running = false;
         }
-        if (m_players_running) {
-            threadWaitForExit(&m_players_thread);
-            threadClose(&m_players_thread);
-            m_players_running = false;
-        }
 #ifdef SL_QEXT
         DiscordExit();
 #endif
@@ -375,9 +374,10 @@ namespace sl::menu::ui {
         if (m_bd_cur)        { m_gfx->FreeImage(m_bd_cur);        m_bd_cur = nullptr; }
         if (m_bd_old)        { m_gfx->FreeImage(m_bd_old);        m_bd_old = nullptr; }
         if (m_fm_view)       { m_gfx->FreeImage(m_fm_view);       m_fm_view = nullptr; }
-        if (m_fm_running)    { m_fm_cancel.store(true); threadWaitForExit(&m_fm_thread);
+        if (m_fm_running)    { m_fm_job.Cancel(); threadWaitForExit(&m_fm_thread);
                                threadClose(&m_fm_thread); m_fm_running = false; }
         FreeOobePreviews();
+        EntFreeArt();
         if (m_tile_pic_next) { m_gfx->FreeImage(m_tile_pic_next); m_tile_pic_next = nullptr; }
         for (auto &kv : m_covers)
             if (kv.second) m_gfx->FreeImage(kv.second);
@@ -385,6 +385,8 @@ namespace sl::menu::ui {
         for (auto &kv : m_hb_custom)
             if (kv.second) m_gfx->FreeImage(kv.second);
         m_hb_custom.clear();
+        for (auto &kv : m_flow_titles) m_gfx->FreeImage(kv.second);
+        m_flow_titles.clear();
         for (auto &kv : m_game_wraps)
             if (kv.second) m_gfx->FreeImage(kv.second);
         m_game_wraps.clear();
@@ -492,14 +494,24 @@ namespace sl::menu::ui {
         // after the user's own folders so their indices never move.
         m_colls.erase(std::remove_if(m_colls.begin(), m_colls.end(),
                       [](const Collection &c) { return c.playlist; }), m_colls.end());
-        if (m_retroarch && !XmbModel()) {
-            StartHbScan();
-            for (const auto &sc : m_shortcuts) {     // sorted by category already
-                if (sc.category.empty()) continue;   // stays loose on the top level
+        if (m_retroarch) StartHbScan();
+        // What launcher shortcuts there are to list, still sorted by category:
+        // RetroArch's are opt-in, Vista's are there when Vista has games.
+        std::vector<const hb::Shortcut *> cuts;
+        if (m_retroarch) for (const auto &sc : m_shortcuts) cuts.push_back(&sc);
+        const size_t retro = cuts.size();
+        for (const auto &sc : m_vita) cuts.push_back(&sc);
+        std::inplace_merge(cuts.begin(), cuts.begin() + retro, cuts.end(),
+            [](const hb::Shortcut *a, const hb::Shortcut *b) {
+                return strcasecmp(a->category.c_str(), b->category.c_str()) < 0;
+            });
+        if (!XmbModel()) {
+            for (const auto *sc : cuts) {
+                if (sc->category.empty()) continue;   // stays loose on the top level
                 if (m_colls.empty() || !m_colls.back().playlist ||
-                    m_colls.back().name != sc.category)
-                    m_colls.push_back({ sc.category, {}, true });
-                m_colls.back().keys.push_back("h" + sc.argv);   // its ItemKey
+                    m_colls.back().name != sc->category)
+                    m_colls.push_back({ sc->category, {}, true });
+                m_colls.back().keys.push_back("h" + sc->argv);   // its ItemKey
             }
         }
         // The setting covers the user's folders; playlist ones always show.
@@ -546,26 +558,23 @@ namespace sl::menu::ui {
             }
         }
 
-        // Launcher shortcuts (RetroArch playlists, shortcuts.txt). XMB gives
+        // Launcher shortcuts (RetroArch playlists, shortcuts.txt, Vista). XMB gives
         // them a column each; the other layouts file them into the playlist
         // folders above, since a ROM library is easily larger than everything
         // else on this list put together.
         //
         // Appended in scan order, which ScanShortcuts already sorted by
         // category then name, so XmbRebuild can group them by walking once.
-        if (m_retroarch) {
-            StartHbScan();   // same worker reads both; no-op once it has landed
-            for (const auto &sc : m_shortcuts) {
-                MenuItem it;
-                it.kind     = ItemKind::Homebrew;
-                it.hb_path  = sc.nro;
-                it.hb_argv  = sc.argv;
-                it.name     = sc.name;
-                it.category = sc.category;
-                it.hb_icon  = sc.icon_key;
-                hb_name(it);
-                m_items.push_back(std::move(it));
-            }
+        for (const auto *sc : cuts) {
+            MenuItem it;
+            it.kind     = ItemKind::Homebrew;
+            it.hb_path  = sc->nro;
+            it.hb_argv  = sc->argv;
+            it.name     = sc->name;
+            it.category = sc->category;
+            it.hb_icon  = sc->icon_key;
+            hb_name(it);
+            m_items.push_back(std::move(it));
         }
 
         // System shortcuts (hidden ones are skipped; Theming is never hideable).
@@ -697,8 +706,11 @@ namespace sl::menu::ui {
             for (auto &[name, fa] : m_folder_art) {
                 std::vector<std::string> now;
                 for (const auto &m : fa.peek) now.push_back(ItemKey(m));
-                if (now != was_peek[name]) fa.have = 0;
-                if (now.empty() && fa.tex) { m_gfx->FreeImage(fa.tex); fa.tex = nullptr; }
+                if (now != was_peek[name]) {
+                    fa.have = 0;
+                    if (now.empty() && fa.tex) { m_gfx->FreeImage(fa.tex); fa.tex = nullptr; }
+                }
+                fa.done = false;      // a member may have got its icon since
             }
             if (m_coll_open.empty() && m_search.empty())
                 m_items.erase(std::remove_if(m_items.begin(), m_items.end(),
@@ -721,16 +733,19 @@ namespace sl::menu::ui {
         }
 
         if (!m_search.empty()) {
+            const std::string want = search::Fold(m_search);
+            auto game = [](const MenuItem &it) { return it.kind == ItemKind::Game || it.kind == ItemKind::Homebrew; };
+            const bool entries = SearchListsEntries();
             m_items.erase(std::remove_if(m_items.begin(), m_items.end(),
                 [&](const MenuItem &it) {
-                    if (it.kind != ItemKind::Game && it.kind != ItemKind::Homebrew)
+                    if (!game(it) && (!entries || it.kind == ItemKind::Collection || it.kind == ItemKind::WidgetTile))
                         return true;
-                    return !ContainsFold(it.name, m_search);
+                    return !search::Has(search::Fold(it.name), want);
                 }), m_items.end());
+            std::stable_partition(m_items.begin(), m_items.end(), game);
         }
 
-        if (m_cursor >= (int)m_items.size())
-            m_cursor = m_items.empty() ? 0 : (int)m_items.size() - 1;
+        m_cursor = std::clamp(m_cursor, 0, std::max(0, (int)m_items.size() - 1));
 
         XmbRebuild();   // regroup the cross-media bar for the new list
         FlowRebuild();  // ...and the coverflow's games-only row
@@ -759,10 +774,9 @@ namespace sl::menu::ui {
     void Menu::SaveFavourites() {
         EnsureUserConfigDir();
         const std::string path = GetUserConfigPath("favourites.txt");
-        FILE *fp = fopen(path.c_str(), "w");
+        cfg::Writer fp(path);
         if (!fp) return;
         for (u64 id : m_favourites) fprintf(fp, "%016llX\n", (unsigned long long)id);
-        fclose(fp);
     }
     // collections.txt: "[Name]" starts a collection, then one ItemKey per line.
     void Menu::LoadCollections() {
@@ -770,10 +784,8 @@ namespace sl::menu::ui {
         m_coll_open.clear();
         FILE *fp = fopen(GetUserConfigPath("collections.txt").c_str(), "r");
         if (!fp) return;
-        char line[FS_MAX_PATH + 8];
-        while (fgets(line, sizeof(line), fp)) {
-            std::string l(line);
-            while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+        std::string l;
+        while (cfg::ReadLine(fp, l)) {
             if (l.size() > 2 && l.front() == '[' && l.back() == ']')
                 m_colls.push_back({ l.substr(1, l.size() - 2), {} });
             else if (!l.empty() && !m_colls.empty())
@@ -783,14 +795,13 @@ namespace sl::menu::ui {
     }
     void Menu::SaveCollections() {
         EnsureUserConfigDir();
-        FILE *fp = fopen(GetUserConfigPath("collections.txt").c_str(), "w");
+        cfg::Writer fp(GetUserConfigPath("collections.txt"));
         if (!fp) return;
         for (const auto &c : m_colls) {
             if (c.playlist) continue;
             fprintf(fp, "[%s]\n", c.name.c_str());
             for (const auto &k : c.keys) fprintf(fp, "%s\n", k.c_str());
         }
-        fclose(fp);
     }
     int Menu::CollIndex(const std::string &name) const {
         if (name.empty()) return -1;
@@ -805,6 +816,7 @@ namespace sl::menu::ui {
         m_cursor = 0;
         m_scroll_pos = 0.0f;
         m_xmb_col = -1; m_xmb_item = 0;
+        m_home_placed = name.empty();
         XmbRebuild();
         if (name.empty() && !was.empty()) {     // back out onto the folder
             MenuItem f; f.kind = ItemKind::Collection; f.name = was;
@@ -816,26 +828,25 @@ namespace sl::menu::ui {
         m_hidden.clear();
         FILE *fp = fopen(GetUserConfigPath("hidden.txt").c_str(), "r");
         if (!fp) return;
-        char line[FS_MAX_PATH + 8];
-        while (fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
+        std::string text;
+        while (cfg::ReadLine(fp, text)) {
+            char *line = text.data();
             if (line[0]) m_hidden.insert(line);
         }
         fclose(fp);
     }
     void Menu::SaveHidden() {
         EnsureUserConfigDir();
-        FILE *fp = fopen(GetUserConfigPath("hidden.txt").c_str(), "w");
+        cfg::Writer fp(GetUserConfigPath("hidden.txt"));
         if (!fp) return;
         for (const auto &k : m_hidden) fprintf(fp, "%s\n", k.c_str());
-        fclose(fp);
     }
     void Menu::DropHbCustom(const std::string &key) {
+        StaleFaces();   // folder faces too
         auto t = m_hb_custom.find(key);
         if (t == m_hb_custom.end()) return;
         if (t->second) m_gfx->FreeImage(t->second);
         m_hb_custom.erase(t);
-        for (auto &kv : m_folder_art) kv.second.have = 0;   // folder faces too
     }
     std::string Menu::HbStem(const MenuItem &it) const {
         std::string src = it.hb_argv.empty() ? it.hb_path : it.hb_argv;
@@ -858,9 +869,26 @@ namespace sl::menu::ui {
         SDL_Texture *tex = nullptr;
         auto file = m_hb_custom_files.find(HbStem(it));
         if (file != m_hb_custom_files.end())
-            tex = m_gfx->LoadImage((std::string(kHbCustomDir) + file->second).c_str());
+            {
+                const std::string path = std::string(kHbCustomDir) + file->second;
+                tex = m_hb_icons.Plain() ? m_gfx->LoadImage(path.c_str())
+                                         : m_hb_icons.LoadAs(SDL_IOFromFile(path.c_str(), "rb"), 256);
+            }
         m_hb_custom[key] = tex;
         return tex;
+    }
+    // Whether its picture is still being loaded: not the same as having none.
+    bool Menu::ArtComing(const MenuItem &it) {
+        if (it.kind == ItemKind::Game)     return !m_icons.Known(it.app_id);
+        if (it.kind == ItemKind::Homebrew) return !HbCustomIcon(it) && !m_hb_icons.Known(it.hb_icon);
+        return false;
+    }
+    // The pictures a row will need next, a few either side of what it shows.
+    void Menu::HomeAhead(int first, int last) {
+        const std::vector<int> &r = m_home_row[0];
+        for (int k = 1; k <= 3; k++)
+            for (const int i : { last + k, first - k })
+                if (i >= 0 && i < (int)r.size() && m_items[r[i]].kind != ItemKind::Collection) ItemArt(m_items[r[i]]);
     }
     SDL_Texture *Menu::ItemArt(const MenuItem &it) {
         if (it.kind == ItemKind::Game)     return m_icons.Get(it.app_id);
@@ -876,25 +904,57 @@ namespace sl::menu::ui {
         // plate changed), so the face fills in rather than staying half empty.
         // Where the games inside are drawn by their box art (Flow, the tall
         // Shelf), the folder is made of that art too, so it shows what the
-        // folder holds (issue #23); each cell is stretched back to a box's
-        // shape with the tile. A member without its cover yet keeps its icon.
+        // folder holds (issue #23); the face is drawn as tall as a box, which
+        // gives each cell a box's shape. A member without its cover yet keeps
+        // its icon.
         const bool boxes = m_ui_mode == UiMode::Flow || (m_ui_mode == UiMode::Shelf && m_shelf_vertical);
-        SDL_Texture *src[4]; int n = 0, covers = boxes ? 0 : -1;
-        for (const auto &m : fa.peek) {
-            SDL_Texture *s = boxes ? FlowCover(m) : nullptr;
-            if (s) covers++;
-            else s = ItemArt(m);
-            if (s) src[n++] = s;
-        }
         const SDL_Color plate = IconPlate(m_theme.Current(), 255);
         const bool same_plate = fa.plate.r == plate.r && fa.plate.g == plate.g &&
                                 fa.plate.b == plate.b;
+        // A finished face leaves its members' pictures alone: a page of folders
+        // asks for more of them than the icon cache holds, and they would push
+        // each other out and load again every frame. Whatever changes a picture
+        // calls StaleFaces.
+        if (fa.done && same_plate && boxes == (fa.covers >= 0)) return fa.tex;
+        if (boxes && m_face_slot.empty()) m_face_slot = it.name;
+        const bool turn = boxes && m_face_slot == it.name;
+        if (boxes && !turn && fa.tex && fa.have > 0 && same_plate && fa.covers >= 0) return fa.tex;   // good enough till then
+        SDL_Texture *src[4]; float shape[4]; int n = 0, covers = boxes ? 0 : -1;
+        bool done = true;
+        for (const auto &m : fa.peek) {
+            SDL_Texture *s = turn ? FlowCover(m) : nullptr;
+            const int had = covers;
+            if (s) covers++;
+            else {
+                s = ItemArt(m);
+                const bool game = m.kind == ItemKind::Game;
+                if (game && boxes && !m_covers.count(m.app_id)) done = false;   // its cover may still come
+                if (!s && !(game ? m_icons.Known(m.app_id) : m_hb_icons.Known(m.hb_icon))) done = false;
+            }
+            if (!s) continue;
+            shape[n] = m.kind == ItemKind::Homebrew && !HbCustomIcon(m) ? m_hb_icons.Stretch(m.hb_icon) : 1.0f;
+            if (boxes) shape[n] = covers > had ? 1.0f : shape[n] * kFlowHalf / kFlowDefaults[0];
+            src[n++] = s;
+        }
         if (n > 0 && (n > fa.have || covers != fa.covers || !same_plate || !fa.tex)) {
             if (fa.tex) m_gfx->FreeImage(fa.tex);
-            fa.tex = m_gfx->Mosaic(src, n, 256, plate);
+            fa.tex = m_gfx->Mosaic(src, n, 256, plate, shape);
             fa.have = n; fa.plate = plate; fa.covers = covers;
         }
+        fa.done = done && n == fa.have;
+        if (fa.done) {
+            fa.plate = plate; fa.covers = covers;       // of no pictures, too
+            if (turn) m_face_slot.clear();              // the next folder's turn
+        }
         return fa.tex;
+    }
+    void Menu::StaleFaces() {
+        for (auto &kv : m_folder_art) { kv.second.have = 0; kv.second.done = false; }
+    }
+    void Menu::KeepFaceCovers(std::unordered_set<u64> &ids) const {
+        const auto f = m_folder_art.find(m_face_slot);
+        if (f == m_folder_art.end() || f->second.done) return;
+        for (const auto &m : f->second.peek) ids.insert(m.app_id);
     }
     // Homebrew favourites are kept as .nro paths, one per line.
     bool Menu::IsHbFavourite(const std::string &path) const {
@@ -910,9 +970,9 @@ namespace sl::menu::ui {
         m_hb_favs.clear();
         FILE *fp = fopen(GetUserConfigPath("hb_favourites.txt").c_str(), "r");
         if (!fp) return;
-        char line[FS_MAX_PATH + 2];
-        while (fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
+        std::string text;
+        while (cfg::ReadLine(fp, text)) {
+            char *line = text.data();
             if (line[0]) m_hb_favs.push_back(line);
         }
         fclose(fp);
@@ -920,10 +980,9 @@ namespace sl::menu::ui {
     void Menu::SaveHbFavourites() {
         EnsureUserConfigDir();
         const std::string path = GetUserConfigPath("hb_favourites.txt");
-        FILE *fp = fopen(path.c_str(), "w");
+        cfg::Writer fp(path);
         if (!fp) return;
         for (auto &p : m_hb_favs) fprintf(fp, "%s\n", p.c_str());
-        fclose(fp);
     }
     void Menu::LoadSort() {
         FILE *fp = fopen(GetUserConfigPath("sort.txt").c_str(), "r");
@@ -936,27 +995,13 @@ namespace sl::menu::ui {
     void Menu::SaveSort() {
         EnsureUserConfigDir();
         const std::string path = GetUserConfigPath("sort.txt");
-        FILE *fp = fopen(path.c_str(), "w");
+        cfg::Writer fp(path);
         if (!fp) return;
         fprintf(fp, "%d\n", (int)m_sort);
-        fclose(fp);
     }
-    // Case-insensitive substring. ASCII folding only: a UTF-8 name passes
-    // through byte for byte, so an accented title still matches when typed the
-    // way it is spelled - which is all the built-in keyboard can produce.
-    bool Menu::ContainsFold(const std::string &hay, const std::string &needle) {
-        if (needle.empty()) return true;
-        if (hay.size() < needle.size()) return false;
-        auto lower = [](unsigned char c) {
-            return (char)((c >= 'A' && c <= 'Z') ? c + 32 : c);
-        };
-        for (size_t i = 0; i + needle.size() <= hay.size(); i++) {
-            size_t k = 0;
-            while (k < needle.size() &&
-                   lower((unsigned char)hay[i + k]) == lower((unsigned char)needle[k])) k++;
-            if (k == needle.size()) return true;
-        }
-        return false;
+    // The coverflow, Deck's covers and Metro's cards show games alone.
+    bool Menu::SearchListsEntries() const {
+        return m_ui_mode != UiMode::Metro && m_ui_mode != UiMode::Flow && m_ui_mode != UiMode::Deck;
     }
 
     // Search opens the menu's own keyboard - no applet round trip, so the list
@@ -1006,9 +1051,9 @@ namespace sl::menu::ui {
         m_order.clear();
         FILE *fp = fopen(GetUserConfigPath("order.txt").c_str(), "r");
         if (!fp) return;
-        char line[FS_MAX_PATH + 4];
-        while (fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
+        std::string text;
+        while (cfg::ReadLine(fp, text)) {
+            char *line = text.data();
             if (line[0]) m_order.push_back(line);
         }
         fclose(fp);
@@ -1016,10 +1061,9 @@ namespace sl::menu::ui {
     void Menu::SaveOrder() {
         EnsureUserConfigDir();
         const std::string path = GetUserConfigPath("order.txt");
-        FILE *fp = fopen(path.c_str(), "w");
+        cfg::Writer fp(path);
         if (!fp) return;
         for (auto &k : m_order) fprintf(fp, "%s\n", k.c_str());
-        fclose(fp);
     }
     // Reorder the held entry one slot in the given direction, swapping with the
     // adjacent entry (any kind), then persist. Keeps the cursor on the moved item.
@@ -1057,11 +1101,50 @@ namespace sl::menu::ui {
         }
         return false;
     }
+    // The list again, with the cursor, the open options and a held entry on the
+    // one they were on: the rows can come in at any moment, and by position they
+    // would all be left pointing at a neighbour.
+    void Menu::RebuildKeep() {
+        // Before anyone has touched anything the menu opens on its first entry,
+        // whatever that turns out to be.
+        if (!m_used && m_cursor == 0) { RebuildItems(); return; }
+        const std::string key = m_cursor >= 0 && m_cursor < (int)m_items.size() ? ItemKey(m_items[m_cursor]) : std::string();
+        std::string deck;
+        if (m_screen == Screen::DeckLibrary) {   // has a cursor of its own
+            std::vector<int> lib;
+            DeckLibraryList(lib);
+            if (m_deck_lib_cursor >= 0 && m_deck_lib_cursor < (int)lib.size()) deck = ItemKey(m_items[lib[m_deck_lib_cursor]]);
+        }
+        const float list = m_scroll_pos - (float)m_cursor, xmb = m_xmb_item_scroll - (float)m_xmb_item, grid = m_grid_scroll;
+        RebuildItems();
+        if (!key.empty()) SelectByKey(key);
+        // Now in no column (NXE's home shows one game): back to what the bar is on.
+        if (XmbModel() && m_screen == Screen::Main) XmbApplyCursor();
+        const bool there = !key.empty() && m_cursor < (int)m_items.size() && ItemKey(m_items[m_cursor]) == key;
+        if (there) {   // where it was on the screen, too, or part way there
+            m_scroll_pos = std::max(0.0f, (float)m_cursor + list);
+            m_xmb_item_scroll = std::max(0.0f, (float)m_xmb_item + xmb);
+            m_grid_scroll = std::clamp(grid, 0.0f, (float)TileMaxScroll());
+        }
+        if (m_options_open && !there) { m_options_open = false; m_options_sub = Sub_None; }
+        if (m_move_mode && !m_items.empty()) SelectByKey(m_move_key);
+        if (!deck.empty()) {
+            std::vector<int> lib;
+            DeckLibraryList(lib);
+            for (int i = 0; i < (int)lib.size(); i++) if (ItemKey(m_items[lib[i]]) == deck) { m_deck_lib_cursor = i; break; }
+        }
+        if (there && m_screen == Screen::MetroGames) {   // so does that one
+            std::vector<int> lib;
+            MetroLibList(lib);
+            const auto at = std::find(lib.begin(), lib.end(), m_cursor);
+            if (at != lib.end()) m_metro_lib_cur = (int)(at - lib.begin());
+        }
+    }
     void Menu::SetApps(std::vector<AppEntry> apps) {
         m_apps = std::move(apps);
         m_play_dirty = true;   // new/removed titles -> re-query their play stats
         m_art_warm_queued = false;   // and warm the art of any new ones
-        RebuildItems();
+        RebuildKeep();
         // Drop the cursor onto the suspended game so it's one button away. Only
         // mark it done once the jump actually lands - the game may not be in the
         // first (cached) list yet (e.g. a gamecard just inserted), and we want to
@@ -1096,8 +1179,9 @@ namespace sl::menu::ui {
     void Menu::LoadSettings() {
         FILE *fp = fopen(GetUserConfigPath("settings.txt").c_str(), "r");
         if (!fp) return;
-        char line[64];
-        while (fgets(line, sizeof(line), fp)) {
+        std::string text;
+        while (cfg::ReadLine(fp, text)) {
+            const char *line = text.c_str();
             int v = 0;
             if (sscanf(line, "align=%d", &v) == 1 && v >= 0 && v <= 2)
                 m_align = (TextAlign)v;
@@ -1129,8 +1213,23 @@ namespace sl::menu::ui {
             else if (sscanf(line, "mii_pick=%d", &v) == 1) m_mii_pick = v < 0 ? 0 : v;
             else if (unsigned c; sscanf(line, "nxe_icon=%x", &c) == 1)
                 m_nxe_icon = SDL_Color{ (Uint8)(c >> 16), (Uint8)(c >> 8), (Uint8)c, 255 };
+            else if (int c, z, b, r, n; sscanf(line, "line_style=%d,%d,%d,%d,%d", &c, &z, &r, &b, &n) == 5) {
+                m_ln_colors  = std::clamp(c, 0, (int)LC_Count - 1);
+                m_ln_size    = std::clamp(z, 0, 2);
+                m_ln_round   = r != 0;
+                m_ln_buttons = std::clamp(b, 0, 2);
+                m_ln_names   = n != 0;
+            }
+            else if (sscanf(line, "entropy_filter=%d", &v) == 1) m_ent_filter = (v != 0);
+            else if (sscanf(line, "entropy_dither=%d", &v) == 1) m_ent_dither = (v != 0);
+            else if (strncmp(line, "entropy_theme=", 14) == 0 || strncmp(line, "entropy_sky=", 12) == 0) {
+                std::string &dst = line[8] == 't' ? m_ent_theme : m_ent_sky;
+                dst = strchr(line, '=') + 1;
+                while (!dst.empty() && (dst.back() == '\n' || dst.back() == '\r')) dst.pop_back();
+            }
             else if (sscanf(line, "backdrop=%d", &v) == 1 && v >= 0 && v <= 2)
                 m_backdrop = (Backdrop)v;
+            else if (sscanf(line, "launch_anim=%d", &v) == 1) m_launch_anim = (v != 0);
             else if (sscanf(line, "wrap_nav=%d", &v) == 1)
                 m_wrap_nav = (v != 0);
             else if (sscanf(line, "show_hints=%d", &v) == 1)
@@ -1149,9 +1248,6 @@ namespace sl::menu::ui {
                 m_check_updates = (v != 0);
             else if (sscanf(line, "online_count=%d", &v) == 1)
                 m_online_count = (v != 0);
-            else if (sscanf(line, "nextendo_text=%d", &v) == 1 ||
-                     sscanf(line, "nextendo_players=%d", &v) == 1)   // the name the first build saved
-                m_nextendo_players = (v != 0);
             else if (sscanf(line, "discord_alerts=%d", &v) == 1)
                 m_discord_alerts = (v != 0);
             else if (sscanf(line, "discord_game_alerts=%d", &v) == 1)
@@ -1198,7 +1294,7 @@ namespace sl::menu::ui {
     void Menu::SaveSettings() {
         EnsureUserConfigDir();
         const std::string path = GetUserConfigPath("settings.txt");
-        FILE *fp = fopen(path.c_str(), "w");
+        cfg::Writer fp(path);
         if (!fp) return;
         fprintf(fp, "align=%d\n", (int)m_align);
         fprintf(fp, "ui_mode=%d\n", (int)m_ui_mode);
@@ -1219,14 +1315,16 @@ namespace sl::menu::ui {
         if (m_ui_mode == UiMode::Metro) { if (FILE *ff = fopen(sl::smi::HomeFrameFlag, "w")) fclose(ff); }
         else remove(sl::smi::HomeFrameFlag);
         fprintf(fp, "backdrop=%d\n", (int)m_backdrop);
-        fprintf(fp, "wrap_nav=%d\n", m_wrap_nav ? 1 : 0);
+        fprintf(fp, "line_style=%d,%d,%d,%d,%d\n", m_ln_colors, m_ln_size, m_ln_round ? 1 : 0, m_ln_buttons, m_ln_names ? 1 : 0);
+        fprintf(fp, "launch_anim=%d\nwrap_nav=%d\n", m_launch_anim ? 1 : 0, m_wrap_nav ? 1 : 0);
+        fprintf(fp, "entropy_theme=%s\nentropy_sky=%s\nentropy_filter=%d\nentropy_dither=%d\n", m_ent_theme.c_str(), m_ent_sky.c_str(),
+                m_ent_filter ? 1 : 0, m_ent_dither ? 1 : 0);
         fprintf(fp, "show_hints=%d\n", m_show_hints ? 1 : 0);
         fprintf(fp, "show_counter=%d\n", m_show_counter ? 1 : 0);
         fprintf(fp, "collections=%d\n", m_collections ? 1 : 0);
         fprintf(fp, "retroarch=%d\n", m_retroarch ? 1 : 0);
         fprintf(fp, "check_updates=%d\n", m_check_updates ? 1 : 0);
         fprintf(fp, "online_count=%d\n", m_online_count ? 1 : 0);
-        fprintf(fp, "nextendo_text=%d\n", m_nextendo_players ? 1 : 0);
         fprintf(fp, "discord_alerts=%d\n", m_discord_alerts ? 1 : 0);
         fprintf(fp, "discord_game_alerts=%d\n", m_discord_game_alerts ? 1 : 0);
         fprintf(fp, "discord_rpc=%d\n", m_discord_rpc ? 1 : 0);
@@ -1238,14 +1336,13 @@ namespace sl::menu::ui {
         fprintf(fp, "sgdb=%d\n", m_sgdb_enabled ? 1 : 0);
         fprintf(fp, "welcome=%d\n", m_welcome_enabled ? 1 : 0);
         fprintf(fp, "lang=%s\n", m_lang);
-        fclose(fp);
     }
     void Menu::LoadNames() {
         m_names.clear();
         FILE *fp = fopen(GetUserConfigPath("names.txt").c_str(), "r");
-        char line[160];
-        while (fp && fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
+        std::string text;
+        while (fp && cfg::ReadLine(fp, text)) {
+            char *line = text.data();
             char *eq = strchr(line, '=');
             if (!eq) continue;
             *eq = '\0';
@@ -1256,9 +1353,9 @@ namespace sl::menu::ui {
         // Homebrew has no title id, so its renames go by ItemKey: "key<TAB>name".
         m_hb_names.clear();
         if (FILE *hp = fopen(GetUserConfigPath("hb_names.txt").c_str(), "r")) {
-            char hl[1024];
-            while (fgets(hl, sizeof(hl), hp)) {
-                hl[strcspn(hl, "\r\n")] = '\0';
+            std::string text;
+            while (cfg::ReadLine(hp, text)) {
+                char *hl = text.data();
                 char *tab = strchr(hl, '\t');
                 if (tab && tab[1]) { *tab = '\0'; m_hb_names[hl] = tab + 1; }
             }
@@ -1268,14 +1365,12 @@ namespace sl::menu::ui {
     void Menu::SaveNames() {
         EnsureUserConfigDir();
         const std::string path = GetUserConfigPath("names.txt");
-        FILE *fp = fopen(path.c_str(), "w");
+        cfg::Writer fp(path);
         if (!fp) return;
         for (auto &n : m_names)
             fprintf(fp, "%016llX=%s\n", (unsigned long long)n.first, n.second.c_str());
-        fclose(fp);
-        if (FILE *hp = fopen(GetUserConfigPath("hb_names.txt").c_str(), "w")) {
+        if (cfg::Writer hp(GetUserConfigPath("hb_names.txt")); hp) {
             for (auto &n : m_hb_names) fprintf(hp, "%s\t%s\n", n.first.c_str(), n.second.c_str());
-            fclose(hp);
         }
     }
     const std::string *Menu::CustomName(u64 app_id) const {
@@ -1322,6 +1417,10 @@ namespace sl::menu::ui {
 
         cfg::SetUser(m_user);
         cfg::NoteNickname(m_nickname);
+        // The last account's picture goes with it (MetroAvatar loads the new one).
+        if (m_metro_avatar) m_gfx->FreeImage(m_metro_avatar);
+        m_metro_avatar = nullptr;
+        m_metro_avatar_tried = false;
         // The daemon launches games as this user; without this a switched
         // account still played on the previous one's saves.
         sl::smi::SendMenuCommand(sl::smi::SystemMessage::SetSelectedUser,
@@ -1346,8 +1445,8 @@ namespace sl::menu::ui {
         RebuildItems();
     }
     void Menu::SetStatus(const char *msg) {
-        strncpy(m_status, T(msg), 127);   // localized; unknown messages pass through
-        m_status[127] = '\0';
+        // Localized; unknown messages pass through.
+        snprintf(m_status, sizeof(m_status), "%s", CutUtf8(T(msg), sizeof(m_status) - 1).c_str());
         m_status_tick = armGetSystemTick();
         m_status_secs = 3;
     }
@@ -1404,8 +1503,52 @@ namespace sl::menu::ui {
     // OnButtonMain/OnButtonDeckLibrary/etc directly, which reached the right
     // screen handler but skipped the sound entirely, because PlayButtonSfx()
     // used to be called only here, from what was then OnButton's own body.
+    Menu::Action Menu::RouteButton(Btn b, u64 &out_app_id) {
+        Action a = Action::None;
+        if (m_launch_tick != 0 || m_return_hold) return a;   // on its way out, or not back yet
+        m_return = Return::Off;             // a button does not wait for the way back
+        if (m_ota != OtaStep::Off)        a = OnButtonUpdate(b);   // over everything, like it is drawn
+        else if (m_options_open)          a = OnButtonOptions(b, out_app_id);
+        else if (m_dialog != Dialog::None) a = OnButtonDialog(b, out_app_id);
+        else switch (m_screen) {
+            case Screen::Oobe:          a = OnButtonOobe(b);          break;
+            case Screen::Main:          a = OnButtonMain(b, out_app_id); break;
+            case Screen::Theming:       a = OnButtonTheming(b);       break;
+            case Screen::Themes:        a = OnButtonThemes(b);        break;
+            case Screen::ThemeEditor:   a = OnButtonEditor(b);        break;
+            case Screen::ColorPicker:   a = OnButtonColorPicker(b);   break;
+            case Screen::MiiPicker:     a = OnButtonMiiPicker(b);     break;
+            case Screen::Fonts:         a = OnButtonFonts(b);         break;
+            case Screen::Widgets:       a = OnButtonWidgets(b);       break;
+            case Screen::WidgetOptions: a = OnButtonWidgetOptions(b); break;
+            case Screen::Keyboard:      a = OnButtonKeyboard(b);      break;
+            case Screen::Music:         a = OnButtonMusic(b);         break;
+            case Screen::Homebrew:      a = OnButtonHomebrew(b, out_app_id); break;
+            case Screen::Album:         a = OnButtonAlbum(b);         break;
+            case Screen::Files:         a = OnButtonFiles(b, out_app_id); break;
+#ifdef SL_QEXT
+            case Screen::Discord:       a = OnButtonDiscord(b);       break;
+#endif
+            case Screen::FlowMenu:      a = OnButtonFlowMenu(b, out_app_id); break;
+            case Screen::DeckMenu:      a = OnButtonDeckMenu(b, out_app_id); break;
+            case Screen::DeckLibrary:   a = OnButtonDeckLibrary(b, out_app_id); break;
+            case Screen::DeckNews:      a = OnButtonDeckNews(b);      break;
+            case Screen::MetroGames:    a = OnButtonMetroGames(b, out_app_id); break;
+            case Screen::FlowSettings:  a = OnButtonFlowSettings(b);  break;
+            case Screen::About:         a = OnButtonAbout(b);         break;
+            case Screen::Welcome:       a = OnButtonWelcome(b);       break;
+            case Screen::SysEntries:    a = OnButtonSysEntries(b);    break;
+            case Screen::Network:       a = OnButtonNetwork(b);       break;
+            case Screen::Bluetooth:     a = OnButtonBluetooth(b);     break;
+            case Screen::CoverPicker:   a = OnButtonCoverPicker(b);   break;
+            case Screen::Power:         a = OnButtonPower(b);         break;
+            case Screen::Payloads:      a = OnButtonPayloads(b);      break;
+        }
+        return a;
+    }
     Menu::Action Menu::DispatchButton(Btn b, u64 &out_app_id) {
         out_app_id = 0;
+        m_used = true;
 
         // Cleared before each dispatch; a handler raises it when its press earns
         // the confirmation cue rather than the ordinary click.
@@ -1431,44 +1574,7 @@ namespace sl::menu::ui {
         const bool options_before = m_options_open;
         const Dialog dialog_before = m_dialog;
 
-        Action a = Action::None;
-        if (m_ota != OtaStep::Off)        a = OnButtonUpdate(b);   // over everything, like it is drawn
-        else if (m_options_open)          a = OnButtonOptions(b, out_app_id);
-        else if (m_dialog != Dialog::None) a = OnButtonDialog(b, out_app_id);
-        else switch (m_screen) {
-            case Screen::Oobe:          a = OnButtonOobe(b);          break;
-            case Screen::Main:          a = OnButtonMain(b, out_app_id); break;
-            case Screen::Theming:       a = OnButtonTheming(b);       break;
-            case Screen::Themes:        a = OnButtonThemes(b);        break;
-            case Screen::ThemeEditor:   a = OnButtonEditor(b);        break;
-            case Screen::ColorPicker:   a = OnButtonColorPicker(b);   break;
-            case Screen::MiiPicker:     a = OnButtonMiiPicker(b);     break;
-            case Screen::Fonts:         a = OnButtonFonts(b);         break;
-            case Screen::Widgets:       a = OnButtonWidgets(b);       break;
-            case Screen::WidgetOptions: a = OnButtonWidgetOptions(b); break;
-            case Screen::Keyboard:      a = OnButtonKeyboard(b);      break;
-            case Screen::Music:         a = OnButtonMusic(b);         break;
-            case Screen::Homebrew:      a = OnButtonHomebrew(b);      break;
-            case Screen::Album:         a = OnButtonAlbum(b);         break;
-            case Screen::Files:         a = OnButtonFiles(b);         break;
-#ifdef SL_QEXT
-            case Screen::Discord:       a = OnButtonDiscord(b);       break;
-#endif
-            case Screen::FlowMenu:      a = OnButtonFlowMenu(b, out_app_id); break;
-            case Screen::DeckMenu:      a = OnButtonDeckMenu(b, out_app_id); break;
-            case Screen::DeckLibrary:   a = OnButtonDeckLibrary(b, out_app_id); break;
-            case Screen::DeckNews:      a = OnButtonDeckNews(b);      break;
-            case Screen::MetroGames:    a = OnButtonMetroGames(b, out_app_id); break;
-            case Screen::FlowSettings:  a = OnButtonFlowSettings(b);  break;
-            case Screen::About:         a = OnButtonAbout(b);         break;
-            case Screen::Welcome:       a = OnButtonWelcome(b);       break;
-            case Screen::SysEntries:    a = OnButtonSysEntries(b);    break;
-            case Screen::Network:       a = OnButtonNetwork(b);       break;
-            case Screen::Bluetooth:     a = OnButtonBluetooth(b);     break;
-            case Screen::CoverPicker:   a = OnButtonCoverPicker(b);   break;
-            case Screen::Power:         a = OnButtonPower(b);         break;
-            case Screen::Payloads:      a = OnButtonPayloads(b);      break;
-        }
+        const Action a = RouteButton(b, out_app_id);
 
         PlayButtonSfx(b, a);
         const bool dir = b == Btn::Up || b == Btn::Down || b == Btn::Left || b == Btn::Right;
@@ -1490,7 +1596,8 @@ namespace sl::menu::ui {
         out_app_id = 0;
         if (m_sd_removed)                 return Action::None;
         if (Locked())                     return Action::None;
-        if (m_launch_tick != 0)           return Action::None;  // already launching
+        if (m_launch_tick != 0 || m_return_hold) return Action::None;  // already launching, or not back yet
+        m_return = Return::Off;
         if (m_options_open)               return Action::None;
         if (m_dialog != Dialog::None)     return Action::None;
 
@@ -1518,6 +1625,62 @@ namespace sl::menu::ui {
     Menu::Action Menu::ActivateSelected(u64 &out_app_id) {
         return ActivateItem(m_items[m_cursor], out_app_id);
     }
+    Menu::Action Menu::LaunchTitle(u64 id, const std::string &vita, bool bounce, u64 &out_app_id) {
+        m_vita_game = vita;
+        bounce = bounce && m_launch_anim;
+        // Every Vita game under Vista's icon has that icon's id, so the id alone
+        // does not say whether this one is what is running.
+        if (m_suspended != 0 && id == m_suspended &&
+            (vita.empty() || vita == hb::vista::Started(id))) {
+            if (!bounce) return Action::ResumeApp;
+            StartLaunchAnim(Action::ResumeApp, id);
+            return Action::None;
+        }
+        if (m_suspended != 0) {
+            m_pending_launch = id;
+            m_dialog_cursor  = 1;
+            m_dialog_title.clear();   // default "Close running application?"
+            m_dialog_note.clear();
+            m_dialog = Dialog::ConfirmCloseForLaunch;
+            return Action::None;
+        }
+        if (bounce) {
+            StartLaunchAnim(Action::LaunchApp, id);
+            return Action::None;
+        }
+        out_app_id = id;
+        return Action::LaunchApp;
+    }
+    Menu::Action Menu::LaunchNro(const std::string &path, const std::string &argv, bool applet,
+                                 bool bounce, u64 &out_app_id) {
+        if (hb::vista::IsVista(path)) {
+            const auto installed = [this](u64 id) {
+                return std::any_of(m_apps.begin(), m_apps.end(),
+                                   [id](const AppEntry &a) { return a.app_id == id; });
+            };
+            u64 named = 0;
+            for (const auto &a : m_apps)
+                if (a.app_id >> 56 == 0x05 && strcasecmp(a.name.c_str(), "Vista") == 0) named = a.app_id;
+            const std::string game = hb::vista::GameOf(argv);
+            bool own = false;
+            const u64 id = hb::vista::TitleFor(game, installed, named, own);
+            if (id) return LaunchTitle(id, own ? std::string() : game, bounce, out_app_id);
+            if (!game.empty()) {
+                m_dialog_title  = T("Vista needs its icon");
+                m_dialog_note   = T("Vita games start through Vista's icon on the HOME Menu, and it is not installed. Open vista.nro in Homebrew: Vista offers to install it.");
+                m_dialog_cursor = 0;
+                m_dialog        = Dialog::CrashReport;   // a one-button notice
+                return Action::None;
+            }
+            applet = true;   // where Vista offers to install its icon
+        }
+        m_hb_launch_path = path;
+        m_hb_launch_argv = argv;
+        const Action a = m_hb_donor && !applet ? Action::LaunchHomebrewApp : Action::LaunchHomebrew;
+        if (!bounce || !m_launch_anim) return a;
+        StartLaunchAnim(a, 0);
+        return Action::None;
+    }
     // By value: opening some of these rebuilds m_items under it.
     Menu::Action Menu::ActivateItem(MenuItem it, u64 &out_app_id) {
 
@@ -1526,41 +1689,12 @@ namespace sl::menu::ui {
             case ItemKind::WidgetTile:
                 return Action::None;
             case ItemKind::Game:
-                if (m_suspended != 0 && it.app_id == m_suspended) {
-                    if (m_ui_mode == UiMode::Flow || m_ui_mode == UiMode::Metro) {
-                        StartLaunchAnim(Action::ResumeApp, it.app_id);
-                        return Action::None;
-                    }
-                    return Action::ResumeApp;
-                }
-                if (m_suspended != 0) {
-                    m_pending_launch = it.app_id;
-                    m_dialog_cursor  = 1;
-                    m_dialog_title.clear();   // default "Close running application?"
-                    m_dialog_note.clear();
-                    m_dialog = Dialog::ConfirmCloseForLaunch;
-                    return Action::None;
-                }
-                if (m_ui_mode == UiMode::Flow || m_ui_mode == UiMode::Metro) {
-                    StartLaunchAnim(Action::LaunchApp, it.app_id);
-                    return Action::None;
-                }
-                out_app_id = it.app_id;
-                return Action::LaunchApp;
+                return LaunchTitle(it.app_id, std::string(), true, out_app_id);
             case ItemKind::RandomGame: {
+                if (!m_search.empty()) { m_search.clear(); RebuildItems(); }
                 const u64 pick = RollRandomGame();   // animates, then lands
                 if (pick == 0) { SetStatus("No games to pick from"); return Action::None; }
-                if (m_suspended != 0 && pick == m_suspended) return Action::ResumeApp;
-                if (m_suspended != 0) {
-                    m_pending_launch = pick;
-                    m_dialog_cursor  = 1;
-                    m_dialog_title.clear();
-                    m_dialog_note.clear();
-                    m_dialog = Dialog::ConfirmCloseForLaunch;
-                    return Action::None;
-                }
-                out_app_id = pick;
-                return Action::LaunchApp;
+                return LaunchTitle(pick, std::string(), false, out_app_id);
             }
             case ItemKind::Theming:
                 m_screen = Screen::Theming;
@@ -1601,10 +1735,7 @@ namespace sl::menu::ui {
             case ItemKind::HomebrewMenu: OpenHomebrewBrowser(); return Action::None;
             case ItemKind::FileManager:  OpenFileManager(); return Action::None;
             case ItemKind::Homebrew:
-                m_hb_launch_path = it.hb_path;
-                m_hb_launch_argv = it.hb_argv;
-                // Run as an application if a donor is set, else as an applet.
-                return m_hb_donor ? Action::LaunchHomebrewApp : Action::LaunchHomebrew;
+                return LaunchNro(it.hb_path, it.hb_argv, false, true, out_app_id);
             // Retired as an entry: Network does this in the menu instead
             // of throwing you into the system applet. The kind itself has
             // to stay - it numbers the saved hide list and it is the icon
@@ -1632,7 +1763,7 @@ namespace sl::menu::ui {
     Menu::Action Menu::OnButtonMain(Btn b, u64 &out_app_id) {
         // The bounce is playing and the launch is already committed; scrolling
         // away underneath it would animate the wrong case.
-        if (m_launch_tick != 0) return Action::None;
+        if (m_launch_tick != 0 || m_return_hold) return Action::None;
         // Metro draws its panels whether or not there is anything in the list,
         // so it takes the buttons first; what it does not claim (X, Y, +, B on
         // a search) falls through to the handling every layout shares.
@@ -1649,7 +1780,7 @@ namespace sl::menu::ui {
             if (b == Btn::B && !m_search.empty()) {
                 m_search.clear();
                 RebuildItems();
-                m_xmb_placed = false;
+                m_xmb_placed = m_home_placed = false;
                 SetStatus(T("Search cleared"));
             } else if (b == Btn::B && !m_coll_open.empty()) {
                 OpenCollection("");
@@ -1678,6 +1809,7 @@ namespace sl::menu::ui {
                 }
                 return Action::None;
             }
+            if ((m_ui_mode == UiMode::Entropy || m_ui_mode == UiMode::Line) && HomeMove(b)) return Action::None;
             if (b == Btn::Left  || b == Btn::Up)   { MoveSelected(-1); return Action::None; }
             if (b == Btn::Right || b == Btn::Down) { MoveSelected(+1); return Action::None; }
             if (b == Btn::A) { m_move_mode = false; SaveOrder(); SetStatus("Order saved"); }
@@ -1706,7 +1838,9 @@ namespace sl::menu::ui {
 
         // Navigation depends on the layout: the text List and the Line cover
         // carousel are 1-D; the Grid moves in two dimensions by whole rows.
-        if (m_ui_mode == UiMode::Grid) {
+        if (m_ui_mode == UiMode::Entropy || m_ui_mode == UiMode::Line) {
+            if (HomeNav(b)) return Action::None;
+        } else if (m_ui_mode == UiMode::Grid) {
             // Every direction is resolved against the packed tile layout rather
             // than against index arithmetic: with mixed tile widths a row is no
             // longer a fixed number of entries, so "the one above" is a question
@@ -1851,7 +1985,7 @@ namespace sl::menu::ui {
             // through to the shared handling below, which is what launches.
             Action da = Action::None;
             if (DeckNav(b, da, out_app_id)) return da;
-        } else if (m_ui_mode == UiMode::Line || m_ui_mode == UiMode::Shelf) {
+        } else if (m_ui_mode == UiMode::Shelf) {
             if (b == Btn::Right || b == Btn::Down) { wrapNext(); return Action::None; }
             if (b == Btn::Left  || b == Btn::Up)   { wrapPrev(); return Action::None; }
             if (b == Btn::R) { step(5);  return Action::None; }
@@ -1880,6 +2014,7 @@ namespace sl::menu::ui {
         if (b == Btn::B && !m_search.empty()) {
             m_search.clear();
             RebuildItems();
+            m_home_placed = false;
             SetStatus(T("Search cleared"));
             return Action::None;
         }
@@ -1989,6 +2124,10 @@ namespace sl::menu::ui {
             // Pinning lives in the homebrew list (X there); this is the way to it
             // from wherever the cursor is.
             m_options.push_back({ T("Add homebrew"), OptAddHomebrew });
+            if (m_ui_mode == UiMode::Entropy) {   // here too, where the icons show what it does
+                m_options.push_back({ std::string(T("Icon colour filter")) + ": " + T(m_ent_filter ? "On" : "Off"), OptEntFilter });
+                m_options.push_back({ std::string(T("Icon dithering")) + ": " + T(m_ent_dither ? "On" : "Off"), OptEntDither });
+            }
             m_options.push_back({ T("Back"), OptSubBack });
             return;
         }
@@ -2005,9 +2144,12 @@ namespace sl::menu::ui {
             m_options.push_back({ IsFavourite(it.app_id) ? T("Remove from Favourites")
                                                          : T("Add to Favourites"), OptFav });
         if (it.kind == ItemKind::Homebrew) {
-            m_options.push_back({ IsHbFavourite(it.hb_path) ? T("Remove from Favourites")
-                                                            : T("Add to Favourites"), OptFav });
-            m_options.push_back({ T("Remove from menu"), OptUnpinHb });
+            // Both go by the .nro, which a shortcut shares with its whole system.
+            if (it.hb_argv.empty()) {
+                m_options.push_back({ IsHbFavourite(it.hb_path) ? T("Remove from Favourites")
+                                                                : T("Add to Favourites"), OptFav });
+                m_options.push_back({ T("Remove from menu"), OptUnpinHb });
+            }
             m_options.push_back({ T("Rename"), OptRename });
             m_options.push_back({ T("Choose icon"), OptPickIcon });
             if (m_hb_custom_files.count(HbStem(it)))
@@ -2019,7 +2161,8 @@ namespace sl::menu::ui {
             m_options.push_back({ T("Collections"), OptCollMenu });
             m_options.push_back({ m_hidden.count(ItemKey(it)) ? T("Unhide") : T("Hide"), OptHide });
         }
-        m_options.push_back({ T("Move"), OptMove });   // any entry can be reordered
+        if (m_ui_mode != UiMode::Metro)   // whose tiles keep an order of their own
+            m_options.push_back({ T("Move"), OptMove });   // any entry can be reordered
         if (m_ui_mode == UiMode::Grid) m_options.push_back({ T("Tile"), OptTileMenu });
         m_options.push_back({ T("More"), OptMoreMenu });
         // Next to last, not last: the cursor wraps, and Up from the top
@@ -2028,6 +2171,7 @@ namespace sl::menu::ui {
         m_options.push_back({ T("Cancel"), OptDismiss });
     }
     const char *Menu::OptionsTitle() const {
+        if (m_options_name) return m_options_name;
         switch (m_options_sub) {
             case Sub_Customize:   return T("Customize");
             case Sub_Tile:        return T("Tile");
@@ -2093,6 +2237,7 @@ namespace sl::menu::ui {
             case OptMove:
                 // Custom order only takes effect in Default sort.
                 if (m_sort != SortMode::Default) { m_sort = SortMode::Default; SaveSort(); RebuildItems(); }
+                if (!m_search.empty()) { m_search.clear(); RebuildItems(); }   // the results are in an order of their own
                 m_move_mode = true;
                 m_move_key  = sel_key;
                 SelectByKey(sel_key);
@@ -2115,6 +2260,14 @@ namespace sl::menu::ui {
                 m_options_open = false;
                 OpenHomebrewBrowser();
                 return Action::None;
+            case OptEntFilter:
+            case OptEntDither: {
+                bool &on = m_options[m_options_cursor].action == OptEntFilter ? m_ent_filter : m_ent_dither;
+                on = !on;
+                SaveSettings();
+                BuildOptions();   // the new label; the menu stays open
+                return Action::None;
+            }
             case OptSort:
                 m_sort = (SortMode)(((int)m_sort + 1) % (int)SortMode::Count);
                 SaveSort();
@@ -2156,6 +2309,7 @@ namespace sl::menu::ui {
                 remove(p);
                 m_custom_icons.erase(id);
                 m_icons.Drop(id);
+                StaleFaces();   // folder faces too
                 SetStatus(T("Icon restored"));
                 return Action::None;
             }
@@ -2442,81 +2596,12 @@ namespace sl::menu::ui {
             m_ping_running = true;
         }
     }
-    void Menu::PlayersTrampoline(void *self) {
-        Menu *m = static_cast<Menu *>(self);
-        static const char *kBase = "https://nextendo.network";
-        m->m_players_result.clear();
-        std::string body;
-        char url[96];
-        for (const char *path : { "/api/online-counts", "/service-catalog/v1/online-counts" }) {
-            snprintf(url, sizeof(url), "%s%s", kBase, path);
-            if (net::Get(url, body, 10))
-                play::ParseNextendoCounts(body, m->m_players_result, path[1] == 's');
-        }
-        for (const auto &g : play::kNextendoGames) {
-            snprintf(url, sizeof(url), "%s%s", kBase, g.path);
-            if (!net::Get(url, body, 10)) continue;
-            const int n = play::ParseNextendoGameStats(body, g.needs_online);
-            if (n >= 0) m->m_players_result[g.id] = std::max(n, m->m_players_result[g.id]);
-        }
-        int online = 0;
-        for (const auto &kv : m->m_players_result) online += kv.second > 0;
-        if (FILE *fp = fopen("sdmc:/slaunch/boot.log", "a")) {
-            fprintf(fp, "players: %zu titles, %d with players\n", m->m_players_result.size(), online);
-            fclose(fp);
-        }
-        m->m_players_done.store(true, std::memory_order_release);
-    }
-    void Menu::PollPlayers() {
-#ifdef SL_SIMULATOR
-#endif
-        if (m_players_running) {
-            if (!m_players_done.load(std::memory_order_acquire)) return;
-            threadWaitForExit(&m_players_thread);
-            threadClose(&m_players_thread);
-            m_players_running = false;
-            // A failed round keeps the last numbers rather than blanking them.
-            if (m_nextendo_players && !m_players_result.empty()) m_players.swap(m_players_result);
-        }
-        if (!m_nextendo_players || !m_deferred_done) return;
-        const u64 now = armGetSystemTick();
-        constexpr u64 kPlayersEveryS = 180;   // each round is several connections
-        if (m_players_tick && now - m_players_tick < kPlayersEveryS * armGetSystemTickFreq()) return;
-        m_players_tick = now;
-        m_players_done.store(false, std::memory_order_release);
-        if (R_SUCCEEDED(threadCreate(&m_players_thread, &Menu::PlayersTrampoline, this,
-                                     nullptr, 0x8000, 0x3B, -2))) {
-            threadStart(&m_players_thread);
-            m_players_running = true;
-        }
-    }
-    // The selected game's count goes where each layout already says things
-    // about the selected game: its counter or play-time line, in its type.
-    int Menu::OnlineCount(const MenuItem &it) const {
-        if (!m_nextendo_players || it.kind != ItemKind::Game) return -1;
-        const auto p = m_players.find(it.app_id);
-        return p == m_players.end() ? -1 : p->second;   // 0 still counts: it is tracked
-    }
-    void Menu::OnlineDot(int x, int y, int d, int n, Uint8 a) {
-        XbCard((float)x, (float)y, (float)d, (float)d, d / 2.0f, 0.0f,
-               n > 0 ? SDL_Color{ 67, 181, 129, 255 } : SDL_Color{ 128, 128, 128, 255 }, a);
-    }
-    void Menu::TextOnline(gfx::FontSize fs, int x, int y, SDL_Color c, const std::string &pre,
-                          const MenuItem &it, int align) {
-        const int n = OnlineCount(it);
-        char on[32] = "";
-        if (n >= 0) snprintf(on, sizeof(on), "%d %s", n, T("online"));
-        const int lh = m_gfx->LineHeight(fs), d = std::max(8, lh * 2 / 5);
-        const int pw  = pre.empty() ? 0 : m_gfx->TextWidth(fs, pre.c_str());
-        const int gap = !pre.empty() && *on ? m_gfx->TextWidth(fs, "   ") : 0;   // the lines' own separator
-        const int ow  = *on ? d + lh / 3 + m_gfx->TextWidth(fs, on) : 0;
-        if (align == 0)     x -= (pw + gap + ow) / 2;
-        else if (align > 0) x -= pw + gap + ow;
-        if (!pre.empty()) m_gfx->Text(fs, x, y, c, pre.c_str());
-        if (!*on) return;
-        x += pw + gap;
-        OnlineDot(x, y + (lh - d) / 2, d, n, c.a);
-        m_gfx->Text(fs, x + d + lh / 3, y, c, on);
+    void Menu::TextAligned(gfx::FontSize fs, int x, int y, SDL_Color c, const std::string &s, int align) {
+        if (s.empty()) return;
+        const int w = m_gfx->TextWidth(fs, s.c_str());
+        if (align == 0)     x -= w / 2;
+        else if (align > 0) x -= w;
+        m_gfx->Text(fs, x, y, c, s.c_str());
     }
     void Menu::PollUpdateCheck() {
         if (m_upd_running && m_upd_done.load(std::memory_order_acquire)) {
@@ -2531,6 +2616,7 @@ namespace sl::menu::ui {
             StartUpdateCheck();
         if (m_upd_running) return;   // the fields below are the worker's until it ends
         if (m_upd_manual) {
+            if (m_options_open || m_dialog != Dialog::None) return;   // it would open under them
             m_upd_manual = false;
             if (m_upd_available && CanOta() && !m_upd_zip.empty()) { m_upd_told = true; AskUpdate(); }
             else if (m_upd_available) {
@@ -2591,18 +2677,6 @@ namespace sl::menu::ui {
     // system entry visibility
     // kSysEntries / kSysEntryN live near the top of the file (the touch code
     // needs the row count).
-    void Menu::StartLaunchAnim(Action a, u64 app_id) {
-        m_launch_tick   = armGetSystemTick();
-        m_launch_fired  = false;
-        m_launch_action = a;
-        m_launch_id     = app_id;
-    }
-    float Menu::LaunchAnimT() const {
-        if (m_launch_tick == 0) return -1.0f;
-        const u64 ms = (armGetSystemTick() - m_launch_tick) * 1000 / armGetSystemTickFreq();
-        const float t = (float)ms / (float)kLaunchMs;
-        return (t > 1.0f) ? 1.0f : t;
-    }
     Menu::Action Menu::TakePendingAction(u64 &out_app_id) {
         const Action a = m_pending_action;
         if (a == Action::None) return a;
@@ -2804,8 +2878,31 @@ namespace sl::menu::ui {
             m_video_player.Tick();
         }
     }
+    void Menu::DrawBackdrop() {
+        if (BladesUi()) DrawBladesFrame();   // on the home screen it draws its own, later
+        else            DrawBackground();
+    }
     void Menu::DrawBackground() {
-        const Theme &t = m_theme.Current();
+        if (!SplitView()) { DrawLayoutBackdrop(); return; }
+        // The theme over the whole screen, and the layout over its left part.
+        const Theme *mine = m_theme.Overridden();
+        m_theme.Override(nullptr);
+        DrawThemeBackdrop();
+        DrawThemeSample();
+        m_theme.Override(mine);
+        if (EntropyUi()) { DrawLayoutBackdrop(); return; }   // a window of its own
+        const SDL_Rect left{ 0, 0, kSplitX, gfx::Gfx::Height };
+        m_gfx->Clip(&left);
+        if (OwnColours()) DrawLayoutBackdrop();
+        else m_gfx->GradientV(m_theme.Current().bg_top, m_theme.Current().bg_bottom);
+        m_gfx->Clip(nullptr);
+        m_gfx->FillRect(kSplitX, 0, 1, gfx::Gfx::Height, SDL_Color{ 255, 255, 255, 90 });
+        GradH(kSplitX + 1, 0, 18, gfx::Gfx::Height, SDL_Color{ 0, 0, 0, 110 }, SDL_Color{ 0, 0, 0, 0 });
+    }
+    void Menu::DrawLayoutBackdrop() {
+        // A theme shown for a moment by its own screens is let go of again. Entropy may
+        // have it as its wallpaper, and lets go of it itself (DrawEntropyBackdrop).
+        if (OwnColours() && !EntropyUi() && !SplitView() && m_wallpaper_theme != -1) FreeThemeBackdrop();
         // Metro in its own colours has its own backdrop on every screen.
         if (m_ui_mode == UiMode::Metro) {
             MetroPalette();
@@ -2828,6 +2925,12 @@ namespace sl::menu::ui {
             return;
         }
         if (NxeUi() && !m_nxe_themed) { DrawNxeFrame(); return; }
+        if (EntropyUi()) { DrawEntropyBackdrop(); return; }
+        DrawThemeBackdrop();
+    }
+    // The theme's own background: its gradient, picture or video, and what moves on it.
+    void Menu::DrawThemeBackdrop() {
+        const Theme &t = m_theme.Current();
         m_gfx->GradientV(t.bg_top, t.bg_bottom);
 
         // Wallpaper first (when set), so ribbons draw on top.
@@ -2904,6 +3007,7 @@ namespace sl::menu::ui {
         char clock[32];
         strftime(clock, sizeof(clock), "%H:%M", &tm_now);
 
+        const int    right = ScreenRight();
         const u32 charge = sys::BatteryPercent();
         const bool charging = sys::Charging();
         // Charging marked with a leading '+' rather than a bolt glyph, for the
@@ -2923,20 +3027,20 @@ namespace sl::menu::ui {
             const std::string s = std::string(date) + "  " + clock + "     " + batt;
             const int sw = m_gfx->TextWidth(FontSize::Small, s.c_str());
             const int ph = m_gfx->LineHeight(FontSize::Small) + 12;
-            const int px = W - kXmbTitleLeft - sw - 24, py = hy - 6;
+            const int px = right - kXmbTitleLeft - sw - 24, py = hy - 6;
             gfx::Gfx::CardStyle cs;
             cs.radius = ph / 2.0f;
             cs.shadow = 0.0f;
             cs.fill   = WithAlpha(t.fg, 40);
-            if (!m_gfx->Card(nullptr, px, py, W - px + ph, ph, cs))
-                m_gfx->FillRect(px, py, W - px, ph, cs.fill);
+            if (right < W || !m_gfx->Card(nullptr, px, py, W - px + ph, ph, cs))
+                m_gfx->FillRect(px, py, right - px, ph, cs.fill);
             m_gfx->Text(FontSize::Small, px + 20, hy, t.fg, s.c_str());
             DrawUsbTag(px - 16, hy);
             return;
         }
-        m_gfx->Text(FontSize::Small, W - kXmbTitleLeft - bw, hy, t.fg, batt);
-        m_gfx->Text(FontSize::Small, W - kXmbTitleLeft - bw - 24 - cw, hy, t.dim, clock);
-        DrawUsbTag(W - kXmbTitleLeft - bw - 24 - cw - 24, hy);
+        m_gfx->Text(FontSize::Small, right - kXmbTitleLeft - bw, hy, t.fg, batt);
+        m_gfx->Text(FontSize::Small, right - kXmbTitleLeft - bw - 24 - cw, hy, t.dim, clock);
+        DrawUsbTag(right - kXmbTitleLeft - bw - 24 - cw - 24, hy);
     }
     void Menu::DrawTopBar(const char *center_title) {
         const Theme &t = m_theme.Current();
@@ -2957,6 +3061,14 @@ namespace sl::menu::ui {
         }
         if (NxeUi()) {
             DrawNxeHeader((center_title && *center_title) ? T(center_title) : "");
+            return;
+        }
+        if (LineUi()) {
+            DrawLineHeader((center_title && *center_title) ? T(center_title) : "");
+            return;
+        }
+        if (EntropyUi()) {
+            DrawEntropyHeader((center_title && *center_title) ? T(center_title) : "");
             return;
         }
 
@@ -2982,22 +3094,21 @@ namespace sl::menu::ui {
 
         int bw = m_gfx->TextWidth(FontSize::Small, batt);
         int nw = m_gfx->TextWidth(FontSize::Small, name);
-        const int edge = 40, gap = 24;
-        m_gfx->Text(FontSize::Small, gfx::Gfx::Width - edge - bw, 16, t.fg, batt);
-        m_gfx->Text(FontSize::Small, gfx::Gfx::Width - edge - bw - gap - nw, 16, t.dim, name);
-        DrawUsbTag(gfx::Gfx::Width - edge - bw - gap - nw - gap, 16);
+        const int edge = 40, gap = 24, right = ScreenRight();
+        m_gfx->Text(FontSize::Small, right - edge - bw, 16, t.fg, batt);
+        m_gfx->Text(FontSize::Small, right - edge - bw - gap - nw, 16, t.dim, name);
+        DrawUsbTag(right - edge - bw - gap - nw - gap, 16);
 
         // Localized when it's a known UI title; user data (theme/widget names)
         // passes through T() unchanged.
-        if (center_title && center_title[0])
-            m_gfx->TextCentered(FontSize::Title, gfx::Gfx::Width / 2, 26, t.title, T(center_title));
+        if (center_title && center_title[0]) LkTitle(T(center_title));
 
         (void)kTopBarH;
     }
     void Menu::DrawHint(const char *hint) {
         if (!m_show_hints) return;
         const Theme &t = m_theme.Current();
-        m_gfx->TextCentered(FontSize::Small, gfx::Gfx::Width / 2, kHintY, t.dim, T(hint));
+        m_gfx->TextCentered(FontSize::Small, ScreenRight() / 2, kHintY, t.dim, T(hint));
     }
 
     // Button-prompt hint bar: real icons (Xelu pack, see
@@ -3011,8 +3122,13 @@ namespace sl::menu::ui {
         // centred legend too, not one placed for a dashboard that is not up.
         const bool own = m_screen == Screen::Oobe || m_screen == Screen::Welcome;
         if (!own && (m_ui_mode == UiMode::Metro || XboxOld())) { MetroHintSegs(segs); return; }
+        if (EntropyUi()) { EntropyHintSegs(segs); return; }
+        // A question has a legend of its own in this very place.
+        if (m_dialog != Dialog::None && !DialogIsNotice() && !m_dialog_legend) return;
         const Theme &t = m_theme.Current();
-        constexpr int kIcon = 22, kIconGap = 2, kLabelGap = 7, kSegGap = 26;
+        const bool line = !own && m_ui_mode == UiMode::Line;
+        constexpr int kIconGap = 2, kLabelGap = 7, kSegGap = 26;
+        const int kIcon = line ? kLnCap : 22;
         const FontSize fs = FontSize::Small;
         const int lh = m_gfx->LineHeight(fs);
 
@@ -3029,22 +3145,32 @@ namespace sl::menu::ui {
             total += segWidth(seg);
         }
 
-        int x = gfx::Gfx::Width / 2 - total / 2;
-        const int y  = kHintY;
-        const int iy = kHintY + (lh - kIcon) / 2;
+        int x = ScreenRight() / 2 - total / 2;
+        int y = kHintY;
+        if (line) {   // under a rule, from the right, as on the HOME Menu
+            m_gfx->FillRect(30, kLnRuleY, ScreenRight() - 60, 1, WithAlpha(t.fg, 110));
+            x = ScreenRight() - 48 - total;
+            y = kLnRuleY + (gfx::Gfx::Height - kLnRuleY - lh) / 2;
+        }
+        const SDL_Color ink = line ? t.fg : t.dim;
+        const int iy = y + (lh - kIcon) / 2;
         first = true;
         for (const HintSeg &seg : segs) {
             if (!first) x += kSegGap;
             first = false;
             for (const char *icon : seg.icons) {
-                if (SDL_Texture *tex = HintIcon(icon))
-                    m_gfx->DrawImageTinted(tex, x, iy, kIcon, kIcon, t.dim);
+                if (line) LnCap(icon, x, y + lh / 2, ink);
+                else if (SDL_Texture *tex = HintIcon(icon))
+                    m_gfx->DrawImageTinted(tex, x, iy, kIcon, kIcon, ink);
+                HintButton(icon, x, kIcon, y);
                 x += kIcon + kIconGap;
             }
             x += kLabelGap - kIconGap;   // undo the last icon's trailing gap
             const char *label = T(seg.label);
-            m_gfx->Text(fs, x, y, t.dim, label);
-            x += m_gfx->TextWidth(fs, label);
+            m_gfx->Text(fs, x, y, ink, label);
+            const int lw = m_gfx->TextWidth(fs, label);
+            if (seg.icons.size()) HintButton(*(seg.icons.end() - 1), x - kLabelGap, lw + kLabelGap, y);
+            x += lw;
         }
     }
 
@@ -3055,18 +3181,42 @@ namespace sl::menu::ui {
     // own comment for why this ignores m_show_hints.
     void Menu::LayoutThemeSync() {
         m_theme.Override(nullptr);
-        const bool blades = BladesUi(), metro = MetroUi(), nxe = NxeUi();
-        if (!blades && !metro && !nxe) return;
+        if (m_ui_mode == UiMode::Entropy) EntHudSync();
+        EntArtSync();
+        const bool blades = BladesUi(), metro = MetroUi(), nxe = NxeUi(), entropy = EntropyUi();
+        const bool line = LineUi() && m_ln_colors != LC_Theme;
+        // The Xbox dashboards are set in letters of their own on every screen,
+        // unless a font was picked under Theming.
+        static constexpr int kXboxPt[] = { 18, 22, 30, 40 }, kMetroPt[] = { 19, 24, 32, 42 };
+        const bool setup = m_screen == Screen::Oobe || m_screen == Screen::Welcome;
+        if (entropy) m_gfx->SetLayoutFont("sdmc:/slaunch/entropy/EntropyMono.ttf");
+        else if (!setup && m_font_applied <= 0 && (XboxOld() || m_ui_mode == UiMode::Metro))
+            m_gfx->SetLayoutFont(LayoutFace(), XboxOld() ? kXboxPt : kMetroPt);
+        else m_gfx->SetLayoutFont(nullptr);
+        m_gfx->SetSquare(entropy);
+        const bool plain = SplitView() && !OwnColours();   // the picker, over a theme that may be any colour
+        if (!blades && !metro && !nxe && !entropy && !line && !plain) return;
         m_layout_theme = m_theme.Current();   // its wallpaper, icon plates and the rest stay
+        if (plain) {
+            m_layout_theme.bg_top = SDL_Color{ 30, 30, 36, 255 };
+            m_layout_theme.bg_bottom = SDL_Color{ 16, 16, 20, 255 };
+            m_layout_theme.fg = m_layout_theme.title = m_layout_theme.icon_fg = SDL_Color{ 240, 240, 240, 255 };
+            m_layout_theme.dim = SDL_Color{ 165, 165, 172, 255 };
+            m_layout_theme.accent = SDL_Color{ 90, 200, 255, 255 };
+            m_theme.Override(&m_layout_theme);
+            return;
+        }
         if (blades)   BladesTheme(m_layout_theme);
         else if (nxe) NxeTheme(m_layout_theme);
+        else if (entropy) EntropyTheme(m_layout_theme);
+        else if (line) LineTheme(m_layout_theme);
         else          MetroTheme(m_layout_theme);
         m_theme.Override(&m_layout_theme);
     }
     void Menu::BackTapBox(int &x, int &y) const {
         x = kBackTapX; y = kBackTapY;
         // Metro: the far end of its hint row (y 652), clear of the hints themselves.
-        if (m_ui_mode == UiMode::Metro && m_screen != Screen::Oobe && m_screen != Screen::Welcome) { x = gfx::Gfx::Width - 224; y = 652 + 13 - kBackTapH / 2; }
+        if (m_ui_mode == UiMode::Metro && m_screen != Screen::Oobe && m_screen != Screen::Welcome) { x = ScreenRight() - 224 + (SplitView() ? 70 : 0); y = 652 + 13 - kBackTapH / 2; }
         // Blades keeps it at the far end of its legend band: the bottom-left
         // corner there belongs to the stack of blades.
         if (BladesUi()) {
@@ -3074,18 +3224,21 @@ namespace sl::menu::ui {
             BladesSpan(left, right);
             x = right - 104; y = BladesHintY() + 13 - kBackTapH / 2;
         }
-        if (NxeUi()) { x = gfx::Gfx::Width - 214; y = 650 + 13 - kBackTapH / 2; }
+        if (LineUi()) { x = 40; y = kLnRuleY + (gfx::Gfx::Height - kLnRuleY - kBackTapH) / 2; }
+        if (NxeUi()) { x = ScreenRight() - 214 + (SplitView() ? 60 : 0); y = 650 + 13 - kBackTapH / 2; }
     }
     void Menu::DrawBackTap() {
+        if (EntropyUi()) { DrawEntropyBack(); return; }
         const Theme &t = m_theme.Current();
         const int icon = 22;
         int bx, by;
         BackTapBox(bx, by);
         const int cy = by + kBackTapH / 2;
         const int ix = bx + 4;
-        if (SDL_Texture *tex = HintIcon("b"))
+        if (LineUi()) LnCap("b", ix, cy, t.dim);
+        else if (SDL_Texture *tex = HintIcon("b"))
             m_gfx->DrawImageTinted(tex, ix, cy - icon / 2, icon, icon, t.dim, 200);
-        m_gfx->Text(FontSize::Small, ix + icon + 6, cy - m_gfx->LineHeight(FontSize::Small) / 2,
+        m_gfx->Text(FontSize::Small, ix + (LineUi() ? kLnCap : icon) + 6, cy - m_gfx->LineHeight(FontSize::Small) / 2,
                     WithAlpha(t.dim, 200), T("Back"));
     }
     // XMB-styled sub-screen list.
@@ -3109,6 +3262,8 @@ namespace sl::menu::ui {
         const int valueX = kXmbMarginLeft + kXmbSpacingH + kXmbLabelLeft
                          + kXmbSettingLeft - kXmbIcon;
 
+        // The bottom of the screen is the legend's, and on Fonts the sample's.
+        const int bot = m_screen == Screen::Fonts ? 600 : kHintY - 8;
         const int first = std::max(0, (int)scroll_pos - kXmbAbove - 1);
         const int last  = std::min((int)labels.size() - 1,
                                    (int)scroll_pos + kXmbBelow + 1);
@@ -3116,32 +3271,33 @@ namespace sl::menu::ui {
         for (int i = first; i <= last; i++) {
             const float d  = (float)i - scroll_pos;
             const int   cy = kXmbMarginTop + kXmbIcon / 2 + (int)XmbRowOffset(d);
-            if (cy >= kXmbFadeBotEnd) break;
+            if (cy >= bot) break;
             if (cy < kXmbFadeEnd)     continue;
 
             float fade = 1.0f;
             if (cy < kXmbFadeStart)
                 fade = (float)(cy - kXmbFadeEnd) / (float)(kXmbFadeStart - kXmbFadeEnd);
-            else if (cy > kXmbFadeBotStart)
-                fade = (float)(kXmbFadeBotEnd - cy)
-                     / (float)(kXmbFadeBotEnd - kXmbFadeBotStart);
+            else if (cy > bot - 70)
+                fade = (float)(bot - cy) / 70.0f;
 
             const bool  sel  = (i == cursor);
             const float prox = std::max(0.0f, 1.0f - std::abs(d));
             const float al   = kXmbAlphaPassive + (kXmbAlphaActive - kXmbAlphaPassive) * prox;
-            const Uint8 a    = (Uint8)((float)alpha * fade * al);
+            const RowMark mk = MarkAt(i);
+            const Uint8 a    = (Uint8)((float)alpha * fade * al * (mk.off ? 0.5f : 1.0f));
 
             const FontSize fs = sel ? FontSize::Normal : FontSize::Small;
             const int      lh = m_gfx->LineHeight(fs);
             m_gfx->Text(fs, textX, cy - lh / 2,
-                        WithAlpha(sel ? t.title : t.fg, a),
+                        WithAlpha(mk.danger ? SDL_Color{ 235, 90, 90, 255 } : sel ? t.title : t.fg, a),
                         Ellipsize(labels[i], valueX - 24 - textX, fs).c_str());
 
+            if (mk.swatch) LkSwatch(valueX, cy, mk.col, t.fg, a);
             if (i < (int)values.size() && !values[i].empty()) {
-                const int vh = m_gfx->LineHeight(FontSize::Small);
-                m_gfx->Text(FontSize::Small, valueX, cy - vh / 2,
+                const int vh = m_gfx->LineHeight(FontSize::Small), vx = valueX + (mk.swatch ? 72 : 0);
+                m_gfx->Text(FontSize::Small, vx, cy - vh / 2,
                             WithAlpha(t.accent, a),
-                            Ellipsize(values[i], W - 60 - valueX, FontSize::Small).c_str());
+                            Ellipsize(values[i], W - 60 - vx, FontSize::Small).c_str());
             }
 
             if (sel) {
@@ -3155,67 +3311,17 @@ namespace sl::menu::ui {
     void Menu::DrawCarousel(const std::vector<std::string> &labels,
                             const std::vector<std::string> &values,
                             int cursor, float &scroll_pos) {
-        const Theme &t = m_theme.Current();
-        if (labels.empty()) return;
-
-        // Every sub-screen routes through here, so this one branch is what
-        // carries the XMB look across the whole menu.
-        if (m_ui_mode == UiMode::XMB) {
-            DrawCarouselXmb(labels, values, cursor, scroll_pos);
-            return;
+        // Every sub-screen routes through here, which is what carries a layout's
+        // look across the whole menu.
+        if (!labels.empty()) switch (MenuLook()) {
+            case Look::XMB:     DrawCarouselXmb(labels, values, cursor, scroll_pos); break;
+            case Look::Metro:   DrawCarouselMetro(labels, values, cursor, scroll_pos); break;
+            case Look::Blades:  DrawCarouselBlades(labels, values, cursor, scroll_pos); break;
+            case Look::NXE:     DrawCarouselNxe(labels, values, cursor, scroll_pos); break;
+            case Look::Entropy: DrawCarouselEntropy(labels, values, cursor, scroll_pos); break;
+            default:            LkList(labels, values, cursor, scroll_pos); break;
         }
-        if (m_ui_mode == UiMode::Metro) {
-            DrawCarouselMetro(labels, values, cursor, scroll_pos);
-            return;
-        }
-        if (BladesUi()) {
-            DrawCarouselBlades(labels, values, cursor, scroll_pos);
-            return;
-        }
-        if (NxeUi()) {
-            DrawCarouselNxe(labels, values, cursor, scroll_pos);
-            return;
-        }
-
-        scroll_pos += (cursor - scroll_pos) * 0.30f;
-        if (std::abs(cursor - scroll_pos) < 0.01f) scroll_pos = (float)cursor;
-
-        const int margin = kListX, center_y = 360, spacing = 48, span = 7;
-        for (int off = -span; off <= span; off++) {
-            const int idx = (int)lroundf(scroll_pos) + off;
-            if (idx < 0 || idx >= (int)labels.size()) continue;
-
-            const float vdist = std::abs((float)idx - scroll_pos);
-            const bool  big   = vdist < 0.5f;
-            const FontSize fs = big ? FontSize::Large : FontSize::Normal;
-            const Uint8 alpha = (Uint8)std::max(24.0f, 255.0f - vdist * 52.0f);
-            const int   lh    = m_gfx->LineHeight(fs);
-            const int   y     = center_y + (int)((idx - scroll_pos) * spacing) - lh / 2;
-            if (y < 90 || y > kHintY - 30) continue;
-
-            const bool sel = (idx == cursor);
-            const std::string &label = labels[idx];
-            const int lw = m_gfx->TextWidth(fs, label.c_str());
-            int tx;
-            switch (m_align) {
-                case TextAlign::Center: tx = (gfx::Gfx::Width - lw) / 2; break;
-                case TextAlign::Right:  tx = gfx::Gfx::Width - margin - lw; break;
-                default:                tx = margin; break;
-            }
-
-            if (sel)
-                m_gfx->Text(FontSize::Large, tx - 34, y, WithAlpha(t.accent, alpha), ">");
-            m_gfx->Text(fs, tx, y, WithAlpha(big ? t.accent : t.fg, alpha), label.c_str());
-
-            if (idx < (int)values.size() && !values[idx].empty()) {
-                const std::string &v = values[idx];
-                const int vy = y + lh - m_gfx->LineHeight(FontSize::Small) - 2;
-                const int vw = m_gfx->TextWidth(FontSize::Small, v.c_str());
-                const int vx = (m_align == TextAlign::Right) ? (tx - vw - 18)
-                                                             : (tx + lw + 18);
-                m_gfx->Text(FontSize::Small, vx, vy, WithAlpha(t.accent, alpha), v.c_str());
-            }
-        }
+        m_row_marks.clear();
     }
 
     // Momentum, shared by every layout
@@ -3234,6 +3340,11 @@ namespace sl::menu::ui {
             case UiMode::Grid:
                 a.pos = &m_grid_scroll;
                 a.max = TileMaxScroll();
+                break;
+            case UiMode::Line:
+            case UiMode::Entropy:
+                a.pos = &m_home_scroll;
+                a.max = HomeMaxScroll();
                 break;
             case UiMode::XMB:
             case UiMode::Blades:
@@ -3256,6 +3367,8 @@ namespace sl::menu::ui {
     // an index into the filtered row for Flow - so it cannot be shared.
     void Menu::SyncCursorFromScroll() {
         switch (m_ui_mode) {
+            case UiMode::Line:
+            case UiMode::Entropy: HomeSyncCursor(); break;
             case UiMode::Flow: {
                 const int fn = (int)m_flow_items.size();
                 if (fn <= 0) break;
@@ -3282,14 +3395,13 @@ namespace sl::menu::ui {
             case UiMode::XMB:
             case UiMode::Blades:
             case UiMode::NXE:
-                m_xmb_item = (int)lroundf(m_xmb_item_scroll);
+                m_xmb_item = std::max(0, (int)lroundf(m_xmb_item_scroll));
                 XmbApplyCursor();
                 break;
             default: {
                 int idx = (int)lroundf(m_scroll_pos);
-                if (idx < 0) idx = 0;
-                if (idx > (int)m_items.size() - 1) idx = (int)m_items.size() - 1;
-                m_cursor = idx;
+                // An empty list (a search that finds nothing) can be flicked too.
+                m_cursor = std::clamp(idx, 0, std::max(0, (int)m_items.size() - 1));
                 break;
             }
         }
@@ -3412,6 +3524,7 @@ namespace sl::menu::ui {
         trim(m_hero_art, free_tex);
         trim(m_game_wraps, free_tex);
         trim(m_shots, [&](FlowShots &s) { free_tex(s.a); free_tex(s.b); });
+        if (low && m_ui_mode == UiMode::Flow) m_hb_icons.Trim(2 * kFlowVisible + 2);   // the row of box art on screen
 #ifdef SL_QEXT
         if (critical) {
 #else
@@ -3420,8 +3533,9 @@ namespace sl::menu::ui {
             DeckFreeArt();
             for (auto &kv : m_folder_art) {
                 free_tex(kv.second.tex);
-                kv.second.tex = nullptr; kv.second.have = 0;
+                kv.second.tex = nullptr;
             }
+            StaleFaces();
         }
     }
 
@@ -3441,13 +3555,14 @@ namespace sl::menu::ui {
             else        { OnButtonKeyboard(Btn::B); }
         }
 #endif
+        m_hint_hits.clear();
+        m_popup_rows.clear();
         TrimArt();
         PollHbScan();       // swap in the homebrew browser list when its worker finishes
         PollResolvePins();  // fold in pinned-homebrew names/icons when its worker finishes
         PollUpdateCheck();  // join the update-check worker when it finishes
         PollOta();          // ...and the updater's
         PollPing();         // anonymous online count heartbeat
-        PollPlayers();      // Nextendo's players per game
 #ifdef SL_QEXT
         PollDiscord();
 #endif
@@ -3474,8 +3589,11 @@ namespace sl::menu::ui {
         // in over the next handful of frames, exactly as it already does while
         // scrolling.
         const bool first_frame = !g_phase_done;
-        m_icons.BeginFrame(first_frame ? 0 : 3);
-        m_hb_icons.BeginFrame(first_frame ? 0 : 2);
+        // These two show a row that scrolls all the time, and ask ahead of it.
+        const bool behind = m_ui_mode == UiMode::Entropy || m_ui_mode == UiMode::Line;
+        m_icons.BeginFrame(first_frame ? 0 : 3, behind);
+        m_hb_icons.BeginFrame(first_frame ? 0 : 2, behind);
+        m_face_slot.clear();
         // Reading and decoding art happens on the art worker; this caps how
         // many finished pictures are uploaded per frame (PollArt takes half).
         m_cover_budget  = first_frame ? 0 : 6;
@@ -3505,7 +3623,8 @@ namespace sl::menu::ui {
         if (m_import_step == 1)      m_import_step = 2;
         else if (m_import_step == 2) RunImport();
         // Warm the art cache once the menu has had a few seconds to itself.
-        if (g_phase_done && !m_art_warm_queued && g_frame1_tick != 0 &&
+        // Entropy shows no box art: it waits for a layout that does.
+        if (g_phase_done && !m_art_warm_queued && g_frame1_tick != 0 && m_ui_mode != UiMode::Entropy &&
             (armGetSystemTick() - g_frame1_tick) > armGetSystemTickFreq() * 3)
             WarmArt();
 
@@ -3551,15 +3670,21 @@ namespace sl::menu::ui {
             // DeckMenu gets its own slide (DrawDeckMenu / DrawDeckMenuClosing)
             // on both ends of the transition, not this generic darken too.
             m_suppress_screen_fade = (m_screen == Screen::DeckMenu ||
-                                      m_screen_seen == Screen::DeckMenu);
+                                      m_screen_seen == Screen::DeckMenu) || m_ui_mode == UiMode::Entropy;
+            // Themes put on the card since: Theming lists them.
+            if (m_screen == Screen::Theming) { m_ent_themes.clear(); m_ent_skies.clear(); m_th_asked.stale = true; }
             m_screen_seen = m_screen;
             m_screen_trans_tick = armGetSystemTick();
         }
 
         // The Fonts and Color-picker screens always render their chrome in the
         // default system font so they can never make themselves unreadable.
-        m_gfx->UseDefaultFont(m_screen == Screen::Fonts || m_screen == Screen::ColorPicker ||
-                              m_screen == Screen::Keyboard);
+        m_gfx->UseDefaultFont(m_screen == Screen::Fonts || (m_screen == Screen::ColorPicker && m_font_applied > 0) ||
+                              (m_screen == Screen::Keyboard && !EntropyUi() && m_font_applied > 0));
+
+        PollReturn();
+        if (!Launching()) m_launch_from = {};
+        m_launch_art = nullptr;
 
         PollBoom();
         if (DrawBoom()) { m_gfx->Present(); return; }
@@ -3607,7 +3732,7 @@ namespace sl::menu::ui {
         // Under the options overlay and any dialog on purpose - both already
         // have their own way out, and neither is what B does while they're up.
         if (m_screen != Screen::Main && m_screen != Screen::Oobe &&
-            !m_options_open && m_dialog == Dialog::None)
+            !PopupOpen())
             DrawBackTap();
         DrawUsbStatus();   // over the screen, under the options overlay and dialogs
 #ifdef SL_QEXT
@@ -3737,18 +3862,7 @@ namespace sl::menu::ui {
             }
         }
 
-        // The back half of the launch bounce fades the whole screen down, so the
-        // menu goes out under the growing case instead of being cut off by the
-        // game appearing. Drawn last, over everything including the widgets.
-        {
-            const float lt = LaunchAnimT();
-            if (lt > kLaunchFadeAt) {
-                const float u = (lt - kLaunchFadeAt) / (1.0f - kLaunchFadeAt);
-                m_gfx->FillRect(0, 0, gfx::Gfx::Width, gfx::Gfx::Height,
-                                SDL_Color{0, 0, 0, (Uint8)(255.0f * u)});
-            }
-        }
-
+        DrawLaunch();
         DrawLock();   // over everything
         m_gfx->Present();
         // First frame is up: write the phase breakdown out once. Everything
@@ -3786,8 +3900,16 @@ namespace sl::menu::ui {
         if (!m_loading && !m_search.empty()) {
             m_gfx->TextCentered(FontSize::Small, gfx::Gfx::Width / 2, 380, t.dim,
                                 ("\"" + m_search + "\"").c_str());
-            m_gfx->TextCentered(FontSize::Small, gfx::Gfx::Width / 2, 420, t.accent,
-                                T("B: Clear search    Y: Search again"));
+            const std::string both = T("B: Clear search    Y: Search again");
+            const int w = m_gfx->TextWidth(FontSize::Small, both.c_str()), x = gfx::Gfx::Width / 2 - w / 2;
+            m_gfx->Text(FontSize::Small, x, 420, t.accent, both.c_str());
+            const size_t cut = both.find("    ");   // each half is the button it names
+            if (cut != std::string::npos) {
+                const int bw = m_gfx->TextWidth(FontSize::Small, both.substr(0, cut).c_str());
+                const int yw = m_gfx->TextWidth(FontSize::Small, both.substr(cut + 4).c_str());
+                HintButton("b", x - 10, bw + 20, 420);
+                HintButton("y", x + w - yw - 10, yw + 20, 420);
+            }
         }
 
         // Three dots, pulsing out of phase with each other - shared by every
@@ -3812,6 +3934,7 @@ namespace sl::menu::ui {
         DrawHint({ {{"plus"}, "Power"} });
     }
     void Menu::DrawMain() {
+        if (m_ui_mode != UiMode::Flow && m_ui_mode != UiMode::Entropy) m_hb_icons.SetScale(gfx::IconCache::GridScale);   // Flow has them larger
         switch (m_ui_mode) {
             case UiMode::Line:    DrawMainLine();    break;
             case UiMode::Grid:    DrawMainGrid();    break;
@@ -3822,6 +3945,7 @@ namespace sl::menu::ui {
             case UiMode::Metro:   DrawMainMetro();   break;
             case UiMode::Blades:  DrawMainBlades();  break;
             case UiMode::NXE:     DrawMainNxe();     break;
+            case UiMode::Entropy: DrawMainEntropy(); break;
             default:              DrawMainList();    break;
         }
 
@@ -3866,14 +3990,33 @@ namespace sl::menu::ui {
         // (XMB already puts it in its header). Top centre, between the clock
         // and the name: every layout's main screen leaves that free, while
         // above the hints it ran into XMB's list, Deck's news and Blades' band.
-        std::string s;
-        if (m_screen == Screen::Main && !m_search.empty() && m_ui_mode != UiMode::XMB)
-            s = std::string(T("Search")) + ": \"" + m_search + "\"    " + T("B: Clear search");
-        else if (m_screen == Screen::Main && !m_coll_open.empty())
-            s = m_coll_open + "    " + T("B: Back");
-        if (!s.empty())
-            m_gfx->TextCentered(FontSize::Small, gfx::Gfx::Width / 2, 16, t.accent,
-                                Ellipsize(s, 560, FontSize::Small).c_str());
+        // A tap on it is the B it names.
+        std::string what, back;
+        if (m_screen == Screen::Main && !m_search.empty() && m_ui_mode != UiMode::XMB) {
+            what = std::string(T("Search")) + ": \"" + m_search + "\"";
+            back = T("B: Clear search");
+        } else if (m_screen == Screen::Main && !m_coll_open.empty()) {
+            what = m_coll_open;
+            back = T("B: Back");
+        }
+        if (!back.empty() && EntropyUi()) DrawEntropyFilter(what, back);
+        else if (!back.empty()) {
+            const int bw = m_gfx->TextWidth(FontSize::Small, back.c_str());
+            int x, y = 16;
+            if (BladesUi()) {   // its header names the search or the folder; this goes at the far end of it
+                int left, right;
+                BladesSpan(left, right);
+                x = right - bw - 12; y = 58;
+            } else {
+                what = Ellipsize(what, 540 - bw, FontSize::Small) + "    ";
+                const int ww = m_gfx->TextWidth(FontSize::Small, what.c_str());
+                x = gfx::Gfx::Width / 2 - (ww + bw) / 2;
+                m_gfx->Text(FontSize::Small, x, y, t.accent, what.c_str());
+                x += ww;
+            }
+            m_gfx->Text(FontSize::Small, x, y, t.accent, back.c_str());
+            HintButton("b", x - 10, bw + 20, y);
+        }
         DrawHint(segs);
     }
     // One square app/entry tile: the cached icon when present, otherwise a
@@ -3989,25 +4132,25 @@ namespace sl::menu::ui {
             m_gfx->FillRect((int)x, (int)y, (int)w, (int)h, WithAlpha(fill, (Uint8)(fill.a * a / 255)));
     }
     // The options overlay, the dialogs and the status toast take the look of
-    // the layout they open over, as the Discord banner does: Metro and Blades
-    // their own, XMB the PS3's smoked column, Deck its frosted side panel, and
-    // every other layout a card in the theme's colours.
+    // the layout they open over, as the Discord banner does: Metro, Blades, NXE
+    // and Entropy their own, XMB the PS3's smoked column, Deck its frosted side
+    // panel, and the rest the ones in Menu_Look.cpp.
     void Menu::DrawOptions() {
         const Theme &t = m_theme.Current();
         const int n = (int)m_options.size();
         if (n == 0) return;
+        PopupBegin();
         if (m_ui_mode == UiMode::Metro) { DrawMetroOptions(); return; }
         if (BladesUi()) { DrawBladesOptions(); return; }
         if (NxeUi())    { DrawNxeOptions(); return; }
+        if (EntropyUi()) { DrawEntropyOptions(); return; }
         const int W = gfx::Gfx::Width, H = gfx::Gfx::Height;
         const int cur = m_options_cursor;
-        // The rows that fit, kept around the cursor (a long Collections list).
-        auto first_of = [&](int vis) { return n > vis ? std::clamp(cur - vis / 2, 0, n - vis) : 0; };
         const SDL_Color white{ 255, 255, 255, 255 };
 
         if (m_ui_mode == UiMode::XMB) {
             const int pw = 440, px = W - pw, rh = 50, top = 130;
-            const int vis = std::min(n, (H - top - 50) / rh), first = first_of(vis);
+            const int vis = RowsThatFit(n, top + 26, rh), first = FirstRow(cur, vis, n);
             m_gfx->FillRect(0, 0, W, H, SDL_Color{ 0, 0, 0, 90 });
             m_gfx->FillRect(px, 0, pw, H, SDL_Color{ 12, 12, 16, 220 });
             m_gfx->FillRect(px, 0, 1, H, SDL_Color{ 255, 255, 255, 50 });
@@ -4016,6 +4159,7 @@ namespace sl::menu::ui {
             for (int k = 0; k < vis; k++) {
                 const int i = first + k, y = top + k * rh;
                 const bool sel = i == cur;
+                PopupRow(i, px, y - 6, pw, rh);
                 if (sel) {
                     m_gfx->FillRect(px + 20, y - 6, pw - 40, rh - 6, SDL_Color{ 255, 255, 255, 26 });
                     m_gfx->FillRect(px + 20, y - 6, pw - 40, 1, SDL_Color{ 255, 255, 255, 80 });
@@ -4024,11 +4168,25 @@ namespace sl::menu::ui {
                 m_gfx->Text(FontSize::Normal, px + 40, y, sel ? white : SDL_Color{ 150, 150, 150, 255 },
                             Ellipsize(m_options[i].label, pw - 80, FontSize::Normal).c_str());
             }
+            // The bar's legend would run under the column and be cut in half:
+            // shade it out, and give the column its own.
+            const int hy = kHintY - 14;
+            m_gfx->FillRectGradientV(0, hy - 30, W, 30, SDL_Color{ 0, 0, 0, 0 }, SDL_Color{ 6, 6, 9, 250 });
+            m_gfx->FillRect(0, hy, W, H - hy, SDL_Color{ 6, 6, 9, 250 });
+            if (m_show_hints) {
+                const std::string sel = std::string("A  ") + T("Select") + "      ", back = std::string("B  ") + T("Back");
+                const int sw = m_gfx->TextWidth(FontSize::Small, sel.c_str());
+                const SDL_Color grey{ 150, 150, 150, 255 };
+                m_gfx->Text(FontSize::Small, px + 40, kHintY, grey, sel.c_str());
+                m_gfx->Text(FontSize::Small, px + 40 + sw, kHintY, grey, back.c_str());
+                HintButton("a", px + 40, sw - 12, kHintY);
+                HintButton("b", px + 40 + sw, m_gfx->TextWidth(FontSize::Small, back.c_str()), kHintY);
+            }
             return;
         }
         if (m_ui_mode == UiMode::Deck) {
             const int pw = 440, px = W - pw, rh = 54, top = 106;
-            const int vis = std::min(n, (H - top - 50) / rh), first = first_of(vis);
+            const int vis = RowsThatFit(n, top + 26, rh), first = FirstRow(cur, vis, n);
             m_gfx->FillRect(0, 0, W, H, SDL_Color{ 0, 0, 0, 150 });
             m_gfx->DrawSceneBlurred(px, 0, pw, H, 10);
             m_gfx->FillRect(px, 0, pw, H, WithAlpha(t.bg_top, 205));
@@ -4038,6 +4196,7 @@ namespace sl::menu::ui {
             for (int k = 0; k < vis; k++) {
                 const int i = first + k, y = top + k * rh;
                 const bool sel = i == cur;
+                PopupRow(i, px, y - 6, pw, rh);
                 if (sel) {
                     m_gfx->FillRect(px, y - 6, pw, rh - 4, WithAlpha(t.accent, 60));
                     m_gfx->FillRect(px, y - 6, 4, rh - 4, t.accent);
@@ -4047,29 +4206,14 @@ namespace sl::menu::ui {
             }
             return;
         }
-        const int rh = 52, pw = 600;
-        const int vis = std::min(n, (H - 200) / rh), first = first_of(vis);
-        const int ph = 80 + vis * rh + 16, px = (W - pw) / 2, py = (H - ph) / 2;
-        const SDL_Color fill{ (Uint8)((t.bg_top.r + t.bg_bottom.r) / 2), (Uint8)((t.bg_top.g + t.bg_bottom.g) / 2),
-                              (Uint8)((t.bg_top.b + t.bg_bottom.b) / 2), 248 };
-        m_gfx->FillRect(0, 0, W, H, SDL_Color{ 0, 0, 0, 150 });
-        PanelCard((float)px, (float)py, (float)pw, (float)ph, 16.0f, 24.0f, fill);
-        PanelCard(px + 20.0f, py + 24.0f, 5.0f, 32.0f, 2.5f, 0.0f, t.accent);
-        m_gfx->Text(FontSize::Normal, px + 38, py + 22, t.title,
-                    Ellipsize(OptionsTitle(), pw - 70, FontSize::Normal).c_str());
-        for (int k = 0; k < vis; k++) {
-            const int i = first + k, y = py + 80 + k * rh;
-            const bool sel = i == cur;
-            if (sel) PanelCard(px + 14.0f, y - 4.0f, pw - 28.0f, rh - 6.0f, 10.0f, 0.0f, WithAlpha(t.accent, 70));
-            m_gfx->Text(FontSize::Normal, px + 38, y + 4, sel ? t.title : t.fg,
-                        Ellipsize(m_options[i].label, pw - 76, FontSize::Normal).c_str());
-        }
+        LkOptions();
     }
     void Menu::DrawStatusToast() {
         if (m_status[0] == '\0') return;
         const u64 now = armGetSystemTick(), freq = armGetSystemTickFreq();
         const float e = (float)(now - m_status_tick) / (float)freq, left = (float)m_status_secs - e;
         if (left <= 0.0f) { m_status[0] = '\0'; return; }
+        if (EntropyUi()) { DrawEntropyToast(); return; }
         auto ease = [](float v) { v = std::clamp(v, 0.0f, 1.0f); return 1.0f - (1.0f - v) * (1.0f - v) * (1.0f - v); };
         const Uint8 a = (Uint8)(255 * std::min(1.0f, left / 0.4f));
         const int W = gfx::Gfx::Width, H = gfx::Gfx::Height;
@@ -4106,14 +4250,6 @@ namespace sl::menu::ui {
                         Ellipsize(m_status, bw - 40, FontSize::Small).c_str());
             return;
         }
-        // A card in the theme's colours, dropping in at the top right.
-        const int bw = std::min(W - 80, std::max(320, tw + 60)), bh = 60;
-        const float x = W - bw - 24, y = 20 - (1.0f - ease(e / 0.3f)) * (bh + 40);
-        const SDL_Color fill{ (Uint8)((t.bg_top.r + t.bg_bottom.r) / 2), (Uint8)((t.bg_top.g + t.bg_bottom.g) / 2),
-                              (Uint8)((t.bg_top.b + t.bg_bottom.b) / 2), 245 };
-        PanelCard(x, y, (float)bw, (float)bh, 14.0f, 18.0f, fill, a);
-        PanelCard(x + 8, y + 12, 5, bh - 24, 2.5f, 0.0f, t.accent, a);
-        m_gfx->Text(FontSize::Small, (int)x + 26, (int)y + 15, WithAlpha(t.title, a),
-                    Ellipsize(m_status, bw - 44, FontSize::Small).c_str());
+        LkToast(e, a);
     }
 } // namespace sl::menu::ui

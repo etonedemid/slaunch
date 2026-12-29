@@ -123,9 +123,6 @@ namespace sl::menu::ui {
         // Its bands are slimmer and nearer the edges than the main screen's, where
         // the screens laid out for the whole display keep their header and legend.
         constexpr int   kBsWideTitleY = 14, kBsWideLegendY = 648, kBsWideBandH = 62;
-        float BsTop(float scroll, int count) {
-            return std::clamp(scroll - (kBsRows - 1) / 2.0f, 0.0f, (float)std::max(0, count - kBsRows));
-        }
 
         // NXE
         // Measured off the 2008 dashboard at 1280x720: the front panel is the
@@ -1051,11 +1048,7 @@ namespace sl::menu::ui {
     bool Menu::BladesUi() const {
         if (m_ui_mode != UiMode::Blades) return false;
         switch (m_screen) {
-            // Setup and the splash keep the theme's look, and so do the screens
-            // where a theme is picked and edited: there the theme is the subject.
-            case Screen::Oobe: case Screen::Welcome:
-            case Screen::Themes: case Screen::ThemeEditor: case Screen::ColorPicker:
-                return false;
+            case Screen::Oobe: case Screen::Welcome: return false;   // setup and the splash keep the theme's look
             default: return true;
         }
     }
@@ -1073,7 +1066,7 @@ namespace sl::menu::ui {
         }
     }
     void Menu::BladesSpan(int &left, int &right) const {
-        if (BladesWide()) { left = kBsWideX; right = W - kBsWideX; return; }
+        if (BladesWide()) { left = kBsWideX; right = SplitView() ? kSplitX - 30 : W - kBsWideX; return; }
         const int n = (int)m_xmb_cols.size(), c = std::clamp(m_xmb_col, 0, n - 1);
         const BladeGeo g(n, m_xmb_col_scroll);
         left = g.Left(c); right = g.Right(c);
@@ -1272,6 +1265,47 @@ namespace sl::menu::ui {
 
     }
 
+    // Launching: blades swing in from both sides, one over the other, and close
+    // on a ring of light. The last pair is the open blade's colour, the rest metal.
+    void Menu::DrawBladesLaunch() {
+        const XboxSkin &sk = Skin();
+        const SDL_Color base = BladesColorOf(m_xmb_col);
+        SDL_Texture *lt = sk.spine, *rt = sk.spine_r ? sk.spine_r : sk.spine;
+        constexpr int pairs = 4;
+        constexpr float tab = 50.0f;
+        for (int k = pairs - 1; k >= 0; k--) {   // the last to come reaches furthest, under the others
+            const float u = LaunchPart(0.05f * k, 0.44f + 0.07f * k);
+            if (u <= 0.0f) continue;
+            const float reach = -kBlBow + (W / 2.0f - tab * (pairs - 1 - k) + kBlBow) * u;
+            const bool own = k == pairs - 1;
+            const SDL_Color face = own ? Shade(base, 0.72f) : Shade(kBlSilver, 0.62f + 0.09f * k);
+            const SDL_Color edge = own ? Gloss(base, 1.18f) : kWhite;
+            for (int side = 0; side < 2; side++) {
+                gfx::Gfx::BandPt body[kBlSeg + 1], rim[kBlSeg + 1];
+                for (int i = 0; i <= kBlSeg; i++) {
+                    const float v = (float)i / kBlSeg, c = v * 2.0f - 1.0f, x = reach + kBlBow * (1.0f - c * c);
+                    if (side == 0) {
+                        body[i] = { -tab, x - tab + 2.0f, v * H, 0.0f, 1.0f, v };
+                        rim[i]  = { x - tab, x, v * H, 0.0f, 1.0f, v };
+                    } else {
+                        body[i] = { W - x + tab - 2.0f, W + tab, v * H, 0.0f, 1.0f, v };
+                        rim[i]  = { W - x, W - x + tab, v * H, 0.0f, 1.0f, v };
+                    }
+                }
+                m_gfx->DrawBand(nullptr, body, kBlSeg + 1, face);
+                m_gfx->DrawBand(side ? rt : lt, rim, kBlSeg + 1, edge);
+            }
+        }
+        const float ring = LaunchPart(0.52f, 0.80f);
+        if (ring > 0.0f) {
+            const float r = 30.0f + 34.0f * ring, cx = W / 2.0f, cy = H / 2.0f;
+            const Uint8 A = (Uint8)(255 * ring);
+            XbCard(cx - r - 10, cy - r - 10, 2 * r + 20, 2 * r + 20, r + 10, 0.0f, SDL_Color{ 255, 255, 255, 70 }, A);
+            XbCard(cx - r, cy - r, 2 * r, 2 * r, r, 0.0f, kWhite, A);
+            XbCard(cx - r + 9, cy - r + 9, 2 * r - 18, 2 * r - 18, r - 9, 0.0f, Shade(base, 0.72f), A);
+        }
+    }
+
     // The title in the blade's top band, with the clock and battery at its far end.
     void Menu::DrawBladesHeader(const char *title) {
         const XboxSkin &sk = Skin();
@@ -1294,37 +1328,51 @@ namespace sl::menu::ui {
             MText(XF_Semi, 30, left, ty, ink, MFit(XF_Semi, 30, title, x - 90 - left).c_str());
     }
 
+    // The lit bar behind what is picked, the glass it lies on, and the words on both.
+    void Menu::XbPick(const SDL_Rect &r, Uint8 a) {
+        const XboxSkin &sk = Skin();
+        if (sk.highlight) { m_gfx->Draw9(sk.highlight, r.x, r.y, r.w, r.h, sk.b_highlight, kWhite, a); return; }
+        if (m_ui_mode == UiMode::NXE) { XbCard((float)r.x, (float)r.y, (float)r.w, (float)r.h, 8.0f, 6.0f, SDL_Color{ 236, 238, 240, 255 }, a); return; }
+        XbCard(r.x - 2.0f, r.y - 1.0f, r.w + 4.0f, r.h + 2.0f, 7.0f, 8.0f, WithAlpha(Gloss(BladesColorOf(m_xmb_col), 1.45f), 235), a);
+        XbCard((float)r.x, r.y + 1.0f, (float)r.w, r.h / 2.0f - 1.0f, 6.0f, 0.0f, SDL_Color{ 255, 255, 255, 70 }, a);
+    }
+    void Menu::XbSheet(const SDL_Rect &r) {
+        const XboxSkin &sk = Skin();
+        if (sk.panel) m_gfx->Draw9(sk.panel, r.x, r.y, r.w, r.h, sk.b_panel, kWhite);
+        else if (m_ui_mode == UiMode::NXE) XbCard((float)r.x, (float)r.y, (float)r.w, (float)r.h, 12.0f, 0.0f, SDL_Color{ 16, 20, 26, 200 });
+        else XbCard((float)r.x, (float)r.y, (float)r.w, (float)r.h, 8.0f, 0.0f, SDL_Color{ 255, 255, 255, 24 });
+    }
+    SDL_Color Menu::XbInk(bool sel) {
+        const XboxSkin &sk = Skin();
+        if (sel) return sk.has_sel ? sk.list_sel : (sk.highlight || m_ui_mode == UiMode::NXE) ? kWhite : Shade(BladesColorOf(m_xmb_col), 0.22f);
+        return sk.has_list ? sk.list_text : m_ui_mode == UiMode::NXE ? SDL_Color{ 246, 248, 246, 255 } : kWhite;
+    }
+
     // A settings list as the main screen draws its own: a sheet of glass, a rule
     // under every row, the selection a lit bar with dark text, values at the right.
     void Menu::DrawCarouselBlades(const std::vector<std::string> &labels,
                                   const std::vector<std::string> &values,
                                   int cursor, float &scroll_pos) {
         const XboxSkin &sk = Skin();
-        const SDL_Color base = BladesColorOf(m_xmb_col);
-        const int n = (int)labels.size();
+        const int n = (int)labels.size(), page = PageRows(kBsRows);
         scroll_pos += (cursor - scroll_pos) * 0.30f;
         if (std::abs(cursor - scroll_pos) < 0.01f) scroll_pos = (float)cursor;
 
         int left, right;
         BladesSpan(left, right);
         // The sheet is as tall as what it holds, up to a page.
-        const int shown = std::min(n, kBsRows);
+        const int shown = std::min(n, page);
         const int pw = std::min(right - left, kBsMaxW), ph = shown * kBsRowH + 16;
         if (sk.panel) m_gfx->Draw9(sk.panel, left, kBsY, pw, ph, sk.b_panel, kWhite);
         else XbCard((float)left, (float)kBsY, (float)pw, (float)ph, 8.0f, 0.0f, SDL_Color{ 255, 255, 255, 24 });
-        const bool marker = n > kBsRows;   // more than a page: a marker down the right edge
+        const bool marker = n > page;   // more than a page: a marker down the right edge
         const int rw = pw - (marker ? 12 : 0);
-        const float top = BsTop(scroll_pos, n);
+        const float top = PageTop(scroll_pos, n, page);
         const int y0 = kBsY + 8, y1 = y0 + shown * kBsRowH;
         const float by = std::clamp(y0 + (scroll_pos - top) * kBsRowH, (float)y0, (float)(y1 - kBsRowH));
-        if (sk.highlight) m_gfx->Draw9(sk.highlight, left + 6, (int)by + 2, rw - 12, kBsRowH - 4, sk.b_highlight, kWhite);
-        else {
-            XbCard(left + 4.0f, by + 1.0f, rw - 8.0f, kBsRowH - 2.0f, 7.0f, 8.0f, WithAlpha(Gloss(base, 1.45f), 235));
-            XbCard(left + 6.0f, by + 3.0f, rw - 12.0f, (kBsRowH - 6.0f) / 2.0f, 6.0f, 0.0f, SDL_Color{ 255, 255, 255, 70 });
-        }
-        const SDL_Color plain = sk.has_list ? sk.list_text : kWhite;
-        const SDL_Color lit = sk.has_sel ? sk.list_sel : (sk.highlight ? kWhite : Shade(base, 0.22f));
-        for (int i = std::max(0, (int)top); i < n && i <= (int)top + kBsRows; i++) {
+        XbPick({ left + 6, (int)by + 2, rw - 12, kBsRowH - 4 }, 255);
+        const SDL_Color plain = XbInk(false), lit = XbInk(true);
+        for (int i = std::max(0, (int)top); i < n && i <= (int)top + page; i++) {
             const float ry = y0 + ((float)i - top) * kBsRowH;
             float vis = 1.0f;
             if (ry < y0) vis = 1.0f - (y0 - ry) / kBsRowH;
@@ -1338,21 +1386,25 @@ namespace sl::menu::ui {
             // A long value gives way to its label, never the other way round.
             const std::string vs = v.empty() ? v : MFit(XF_Semi, 18, v, rw / 2 - 24);
             const int vw = vs.empty() ? 0 : MWidth(XF_Semi, 18, vs.c_str());
-            const SDL_Color c = WithAlpha(sel ? lit : plain, a);
+            const RowMark mk = MarkAt(i);
+            const int sw = mk.swatch ? 72 : 0;
+            if (sw) LkSwatch(left + rw - 20 - vw - 16 - 54, (int)ry + kBsRowH / 2, mk.col, sel ? lit : plain, a);
+            const SDL_Color c = mk.danger ? WithAlpha(SDL_Color{ 235, 90, 90, 255 }, a) : WithAlpha(sel ? lit : plain, mk.off ? a / 2 : a);
             MText(XF_Semi, 21, left + 20, (int)ry + (kBsRowH - 29) / 2, c,
-                  MFit(XF_Semi, 21, labels[i], rw - 40 - (vw ? vw + 24 : 0)).c_str());
+                  MFit(XF_Semi, 21, labels[i], rw - 40 - sw - (vw ? vw + 24 : 0)).c_str());
             if (vw) MText(XF_Semi, 18, left + rw - 20 - vw, (int)ry + (kBsRowH - 25) / 2,
                           WithAlpha(sel ? lit : plain, (Uint8)(a * (sel ? 230 : 190) / 255)), vs.c_str());
         }
         if (marker) {
-            const int bh = kBsRows * kBsRowH, th = std::max(28, bh * kBsRows / n);
-            const int ty = y0 + (int)((bh - th) * (top / (float)(n - kBsRows)));
+            const int bh = page * kBsRowH, th = std::max(28, bh * page / n);
+            const int ty = y0 + (int)((bh - th) * (top / (float)(n - page)));
             m_gfx->FillRect(left + pw - 9, y0, 3, bh, SDL_Color{ 255, 255, 255, 46 });
             m_gfx->FillRect(left + pw - 9, ty, 3, th, SDL_Color{ 255, 255, 255, 215 });
         }
     }
     int Menu::BladesListRowAt(int y, float scroll, int rows) const {
-        return (int)floorf(BsTop(scroll, rows) + (float)(y - (kBsY + 8)) / (float)kBsRowH);
+        if (y < kBsY + 8 || y >= kBsY + 8 + std::min(rows, PageRows(kBsRows)) * kBsRowH) return -1;
+        return (int)floorf(PageTop(scroll, rows, PageRows(kBsRows)) + (float)(y - (kBsY + 8)) / (float)kBsRowH);
     }
 
     // Pop-ups: the screen dimmed, and a pale card in the blade's colour with a darker
@@ -1373,15 +1425,17 @@ namespace sl::menu::ui {
         const int n = (int)m_options.size();
         const SDL_Color base = BladesColorOf(m_xmb_col);
         constexpr int cw = 520;
-        const int ch = kBpHead + n * kBpRowH + 10, y = std::max(12, (H - ch) / 2);
+        const int vis = RowsThatFit(n, kBpHead + 10, kBpRowH), first = FirstRow(m_options_cursor, vis, n), end = first + vis;
+        const int ch = kBpHead + vis * kBpRowH + 10, y = std::max(12, (H - ch) / 2);
         const int x = BladesPopup(cw, ch, OptionsTitle());
-        for (int i = 0; i < n; i++) {
-            const int ry = y + kBpHead + i * kBpRowH;
+        for (int i = first; i < end; i++) {
+            const int ry = y + kBpHead + (i - first) * kBpRowH;
             const bool sel = i == m_options_cursor;
+            PopupRow(i, x, ry, cw, kBpRowH);
             if (sel) {   // on the pale card the selection is the dark one
                 XbCard(x + 6.0f, ry + 1.0f, cw - 12.0f, kBpRowH - 2.0f, 7.0f, 6.0f, Shade(base, 0.50f));
                 XbCard(x + 8.0f, ry + 3.0f, cw - 16.0f, (kBpRowH - 6.0f) / 2.0f, 6.0f, 0.0f, SDL_Color{ 255, 255, 255, 36 });
-            } else if (i + 1 < n && i + 1 != m_options_cursor) {
+            } else if (i + 1 < end && i + 1 != m_options_cursor) {
                 m_gfx->FillRect(x + 16, ry + kBpRowH - 1, cw - 32, 1, WithAlpha(Shade(base, 0.45f), 70));
             }
             MText(XF_Semi, 21, x + 22, ry + (kBpRowH - 29) / 2, sel ? kWhite : Shade(base, 0.20f),
@@ -1391,21 +1445,7 @@ namespace sl::menu::ui {
     void Menu::DrawBladesDialog() {
         const SDL_Color base = BladesColorOf(m_xmb_col);
         constexpr int cw = 600;
-        // The note, wrapped to the card.
-        std::vector<std::string> lines;
-        {
-            std::string line, word;
-            auto flush = [&]() {
-                if (word.empty()) return;
-                const std::string t = line.empty() ? word : line + " " + word;
-                if (!line.empty() && MWidth(XF_Semi, 19, t.c_str()) > cw - 48) { lines.push_back(line); line = word; }
-                else line = t;
-                word.clear();
-            };
-            for (char c : m_dialog_note) { if (c == ' ' || c == '\n') flush(); else word += c; }
-            flush();
-            if (!line.empty()) lines.push_back(line);
-        }
+        const std::vector<std::string> lines = MWrap(XF_Semi, 19, m_dialog_note, cw - 48);
         const int nopts = DialogIsNotice() ? 1 : 2;   // a notice has only OK
         const int noteH = lines.empty() ? 0 : (int)lines.size() * 26 + 14;
         const int ch = kBpHead + noteH + nopts * kBpRowH + 10, y = std::max(12, (H - ch) / 2);
@@ -1418,6 +1458,7 @@ namespace sl::menu::ui {
         for (int i = 0; i < nopts; i++) {
             const int ry = y + kBpHead + noteH + i * kBpRowH;
             const bool sel = i == m_dialog_cursor;
+            PopupRow(i, x, ry, cw, kBpRowH);
             if (sel) {
                 XbCard(x + 6.0f, ry + 1.0f, cw - 12.0f, kBpRowH - 2.0f, 7.0f, 6.0f, Shade(base, 0.50f));
                 XbCard(x + 8.0f, ry + 3.0f, cw - 16.0f, (kBpRowH - 6.0f) / 2.0f, 6.0f, 0.0f, SDL_Color{ 255, 255, 255, 36 });
@@ -1435,16 +1476,11 @@ namespace sl::menu::ui {
     namespace {
         constexpr int kNxListY = 128, kNxRowH = 46, kNxRows = 10, kNxListW = 820, kNxHintY = 650;
         constexpr SDL_Color kNxInk{ 246, 248, 246, 255 }, kNxDim{ 200, 206, 210, 255 };
-        float NxTop(float scroll, int count) {
-            return std::clamp(scroll - (kNxRows - 1) / 2.0f, 0.0f, (float)std::max(0, count - kNxRows));
-        }
     }
     bool Menu::NxeUi() const {
         if (m_ui_mode != UiMode::NXE) return false;
         switch (m_screen) {
-            case Screen::Oobe: case Screen::Welcome:
-            case Screen::Themes: case Screen::ThemeEditor: case Screen::ColorPicker:
-                return false;
+            case Screen::Oobe: case Screen::Welcome: return false;
             default: return true;
         }
     }
@@ -1472,7 +1508,7 @@ namespace sl::menu::ui {
         char clock[16], batt[24];
         strftime(clock, sizeof(clock), "%H:%M", &tm_now);
         snprintf(batt, sizeof(batt), sys::Charging() ? "+%lu%%" : "%lu%%", (unsigned long)sys::BatteryPercent());
-        int x = W - 60 - MWidth(XF_Semi, 18, batt);
+        int x = ScreenRight() - 60 - MWidth(XF_Semi, 18, batt);
         MText(XF_Semi, 18, x, 40, ink, batt);
         x -= 20 + MWidth(XF_Semi, 18, clock);
         MText(XF_Semi, 18, x, 40, WithAlpha(ink, 205), clock);
@@ -1483,23 +1519,21 @@ namespace sl::menu::ui {
     void Menu::DrawCarouselNxe(const std::vector<std::string> &labels,
                                const std::vector<std::string> &values, int cursor, float &scroll_pos) {
         const XboxSkin &sk = Skin();
-        const int n = (int)labels.size();
+        const int n = (int)labels.size(), page = PageRows(kNxRows);
         scroll_pos += (cursor - scroll_pos) * 0.30f;
         if (std::abs(cursor - scroll_pos) < 0.01f) scroll_pos = (float)cursor;
-        const int shown = std::min(n, kNxRows);
-        const int left = kNxX - 16, pw = kNxListW, ph = shown * kNxRowH + 16;
+        const int shown = std::min(n, page);
+        const int left = kNxX - 16, pw = SplitView() ? 760 : kNxListW, ph = shown * kNxRowH + 16;
         if (sk.panel) m_gfx->Draw9(sk.panel, left, kNxListY, pw, ph, sk.b_panel, kWhite);
         else XbCard((float)left, (float)kNxListY, (float)pw, (float)ph, 12.0f, 0.0f, SDL_Color{ 16, 20, 26, 200 });
-        const bool marker = n > kNxRows;
+        const bool marker = n > page;
         const int rw = pw - (marker ? 12 : 0);
-        const float top = NxTop(scroll_pos, n);
+        const float top = PageTop(scroll_pos, n, page);
         const int y0 = kNxListY + 8, y1 = y0 + shown * kNxRowH;
         const float by = std::clamp(y0 + (scroll_pos - top) * kNxRowH, (float)y0, (float)(y1 - kNxRowH));
-        if (sk.highlight) m_gfx->Draw9(sk.highlight, left + 6, (int)by + 2, rw - 12, kNxRowH - 4, sk.b_highlight, kWhite);
-        else XbCard(left + 6.0f, by + 2.0f, rw - 12.0f, kNxRowH - 4.0f, 8.0f, 6.0f, SDL_Color{ 236, 238, 240, 255 });
-        const SDL_Color plain = sk.has_list ? sk.list_text : kNxInk;
-        const SDL_Color lit = sk.has_sel ? sk.list_sel : kWhite;
-        for (int i = std::max(0, (int)top); i < n && i <= (int)top + kNxRows; i++) {
+        XbPick({ left + 6, (int)by + 2, rw - 12, kNxRowH - 4 }, 255);
+        const SDL_Color plain = XbInk(false), lit = XbInk(true);
+        for (int i = std::max(0, (int)top); i < n && i <= (int)top + page; i++) {
             const float ry = y0 + ((float)i - top) * kNxRowH;
             float vis = 1.0f;
             if (ry < y0) vis = 1.0f - (y0 - ry) / kNxRowH;
@@ -1512,20 +1546,25 @@ namespace sl::menu::ui {
             const std::string &v = i < (int)values.size() ? values[i] : std::string();
             const std::string vs = v.empty() ? v : MFit(XF_Semi, 18, v, rw / 2 - 24);
             const int vw = vs.empty() ? 0 : MWidth(XF_Semi, 18, vs.c_str());
-            MText(XF_Semi, 21, left + 22, (int)ry + (kNxRowH - 29) / 2, WithAlpha(sel ? lit : plain, a),
-                  MFit(XF_Semi, 21, labels[i], rw - 44 - (vw ? vw + 24 : 0)).c_str());
+            const RowMark mk = MarkAt(i);
+            const int sw = mk.swatch ? 72 : 0;
+            if (sw) LkSwatch(left + rw - 22 - vw - 16 - 54, (int)ry + kNxRowH / 2, mk.col, sel ? lit : plain, a);
+            MText(XF_Semi, 21, left + 22, (int)ry + (kNxRowH - 29) / 2,
+                  mk.danger ? WithAlpha(SDL_Color{ 235, 90, 90, 255 }, a) : WithAlpha(sel ? lit : plain, mk.off ? a / 2 : a),
+                  MFit(XF_Semi, 21, labels[i], rw - 44 - sw - (vw ? vw + 24 : 0)).c_str());
             if (vw) MText(XF_Semi, 18, left + rw - 22 - vw, (int)ry + (kNxRowH - 25) / 2,
                           WithAlpha(sel ? lit : plain, (Uint8)(a * (sel ? 230 : 180) / 255)), vs.c_str());
         }
         if (marker) {
-            const int bh = kNxRows * kNxRowH, th = std::max(28, bh * kNxRows / n);
-            const int ty = y0 + (int)((bh - th) * (top / (float)(n - kNxRows)));
+            const int bh = page * kNxRowH, th = std::max(28, bh * page / n);
+            const int ty = y0 + (int)((bh - th) * (top / (float)(n - page)));
             m_gfx->FillRect(left + pw - 9, y0, 3, bh, SDL_Color{ 255, 255, 255, 40 });
             m_gfx->FillRect(left + pw - 9, ty, 3, th, SDL_Color{ 255, 255, 255, 200 });
         }
     }
     int Menu::NxeListRowAt(int y, float scroll, int rows) const {
-        return (int)floorf(NxTop(scroll, rows) + (float)(y - (kNxListY + 8)) / (float)kNxRowH);
+        if (y < kNxListY + 8 || y >= kNxListY + 8 + std::min(rows, PageRows(kNxRows)) * kNxRowH) return -1;
+        return (int)floorf(PageTop(scroll, rows, PageRows(kNxRows)) + (float)(y - (kNxListY + 8)) / (float)kNxRowH);
     }
     // Pop-ups: the screen dimmed, a sheet of glass in the middle, its title in
     // the light face above a hairline.
@@ -1552,28 +1591,19 @@ namespace sl::menu::ui {
     void Menu::DrawNxeOptions() {
         const int n = (int)m_options.size();
         constexpr int cw = 520;
-        const int ch = kBpHead + n * kBpRowH + 10, y = std::max(12, (H - ch) / 2);
+        const int vis = RowsThatFit(n, kBpHead + 10, kBpRowH), first = FirstRow(m_options_cursor, vis, n);
+        const int ch = kBpHead + vis * kBpRowH + 10, y = std::max(12, (H - ch) / 2);
         const int x = NxePopup(cw, ch, OptionsTitle());
-        for (int i = 0; i < n; i++)
-            DrawNxeRow(x, y + kBpHead + i * kBpRowH, cw, i == m_options_cursor, m_options[i].label.c_str());
+        for (int i = first; i < first + vis; i++) {
+            const int ry = y + kBpHead + (i - first) * kBpRowH;
+            PopupRow(i, x, ry, cw, kBpRowH);
+            DrawNxeRow(x, ry, cw, i == m_options_cursor, m_options[i].label.c_str());
+        }
     }
     void Menu::DrawNxeDialog() {
         const XboxSkin &sk = Skin();
         constexpr int cw = 600;
-        std::vector<std::string> lines;
-        {
-            std::string line, word;
-            auto flush = [&]() {
-                if (word.empty()) return;
-                const std::string t = line.empty() ? word : line + " " + word;
-                if (!line.empty() && MWidth(XF_Semi, 19, t.c_str()) > cw - 48) { lines.push_back(line); line = word; }
-                else line = t;
-                word.clear();
-            };
-            for (char c : m_dialog_note) { if (c == ' ' || c == '\n') flush(); else word += c; }
-            flush();
-            if (!line.empty()) lines.push_back(line);
-        }
+        const std::vector<std::string> lines = MWrap(XF_Semi, 19, m_dialog_note, cw - 48);
         const int nopts = DialogIsNotice() ? 1 : 2;
         const int noteH = lines.empty() ? 0 : (int)lines.size() * 26 + 14;
         const int ch = kBpHead + noteH + nopts * kBpRowH + 10, y = std::max(12, (H - ch) / 2);
@@ -1584,8 +1614,11 @@ namespace sl::menu::ui {
         for (const std::string &l : lines) { MText(XF_Semi, 19, x + 24, ty, note, l.c_str()); ty += 26; }
         const char *opts[2] = { T("Yes"), T("No") };
         if (nopts == 1) opts[0] = T("OK");
-        for (int i = 0; i < nopts; i++)
-            DrawNxeRow(x, y + kBpHead + noteH + i * kBpRowH, cw, i == m_dialog_cursor, opts[i]);
+        for (int i = 0; i < nopts; i++) {
+            const int ry = y + kBpHead + noteH + i * kBpRowH;
+            PopupRow(i, x, ry, cw, kBpRowH);
+            DrawNxeRow(x, ry, cw, i == m_dialog_cursor, opts[i]);
+        }
     }
 
     // ---------------------------------------------------------------------------
@@ -1605,11 +1638,8 @@ namespace sl::menu::ui {
         DrawXmbIcon(it, x + pad + bs / 2, y + pad + bs / 2, bs, A);
         const int tx = x + pad + bs + 14, tw = x + w - pad - tx;
         int ty = y + pad - 2;
-        std::vector<std::string> name = WrapText(FontSize::Small, it.name, tw);
-        if (name.size() > 2) {   // two lines, the second cut short with "..."
-            for (size_t k = 2; k < name.size(); k++) name[1] += " " + name[k];
-            name.resize(2);
-        }
+        // Two lines, the second cut short with "...".
+        const std::vector<std::string> name = MWrap(XF_Semi, 22, it.name, tw, 2);
         for (const std::string &ln : name) {
             MText(XF_Semi, 22, tx, ty, white, MFit(XF_Semi, 22, ln, tw).c_str());
             ty += 28;
@@ -1663,20 +1693,9 @@ namespace sl::menu::ui {
                 yy += m_ui_mode == UiMode::NXE ? 24 : 28;   // NXE's card is shorter, beside a 7-row list
             }
         }
-        // Time played and when, along the bottom, and who is online in it.
-        const std::string played = MFit(XF_Semi, 16, XboxInfo(it), w - 2 * pad - 120);
-        int px = x + pad;
-        const int py = y + h - pad - 22;
-        if (!played.empty()) {
-            MText(XF_Semi, 16, px, py, grey, played.c_str());
-            px += MWidth(XF_Semi, 16, played.c_str()) + MWidth(XF_Semi, 16, "   ");
-        }
-        if (const int on = OnlineCount(it); on >= 0) {
-            char n[32];
-            snprintf(n, sizeof(n), "%d %s", on, T("online"));
-            OnlineDot(px, py + 7, 9, on, A);
-            MText(XF_Semi, 16, px + 15, py, grey, n);
-        }
+        // Time played and when, along the bottom.
+        const std::string played = MFit(XF_Semi, 16, XboxInfo(it), w - 2 * pad);
+        if (!played.empty()) MText(XF_Semi, 16, x + pad, y + h - pad - 22, grey, played.c_str());
     }
 
     void Menu::DrawMainBlades() {
@@ -1694,6 +1713,7 @@ namespace sl::menu::ui {
             else DrawXmbIcon(it, cx, cy, size, a);
         };
         DrawBladesFrame();
+        LaunchMark({ 0, 0, W, H });
 
         // the open blade's contents, gone while a blade sweeps across
         const float slide = std::min(1.0f, std::abs((float)m_xmb_col - m_xmb_col_scroll) * 1.6f);
@@ -1729,9 +1749,7 @@ namespace sl::menu::ui {
                 MText(XF_Semi, 17, gx + gw - 12 - MWidth(XF_Semi, 17, clock), gy + 4, WithAlpha(kWhite, A), clock);
                 // The gamer picture: the account's own, or a plain figure without one.
                 card(nullptr, gx + 10.0f, gy + 37.0f, 56.0f, 56.0f, 5.0f, 0.0f, Shade(base, 0.62f), A);
-                if (SDL_Texture *mh = MiiRender(1))   // the Mii's head, as a gamer picture
-                    m_gfx->DrawImage(mh, gx + 10, gy + 37, 56, 56, A);
-                else if (SDL_Texture *av = MetroAvatar())
+                if (SDL_Texture *av = MetroAvatar())
                     m_gfx->DrawImage(av, gx + 12, gy + 39, 52, 52, A);
                 else if (SDL_Texture *ic = SystemIcon(ItemKind::UserPage))
                     m_gfx->DrawImageTinted(ic, gx + 18, gy + 45, 40, 40, WithAlpha(kWhite, A));
@@ -1797,13 +1815,13 @@ namespace sl::menu::ui {
                 icon(sel, dx + dw / 2, 132 + as / 2, as, A);
                 int iy = 132 + as + 26;
                 m_gfx->FillRect(dx, iy - 12, dw, 1, SDL_Color{ 255, 255, 255, (Uint8)(A * 80 / 255) });
-                for (const std::string &ln : WrapText(FontSize::Small, sel.name, dw - 8)) {
+                for (const std::string &ln : MWrap(XF_Semi, 24, sel.name, dw - 8)) {
                     if (iy > kBlListY + ph - 60) break;
                     MText(XF_Semi, 24, dx, iy, ink, ln.c_str());
                     iy += 32;
                 }
                 iy += 4;
-                for (const std::string &ln : WrapText(FontSize::Small, XboxInfo(sel), dw - 8)) {
+                for (const std::string &ln : MWrap(XF_Semi, 18, XboxInfo(sel), dw - 8)) {
                     if (iy > kBlListY + ph - 26) break;
                     MText(XF_Semi, 18, dx, iy, soft, ln.c_str());
                     iy += 25;
@@ -2411,6 +2429,8 @@ namespace sl::menu::ui {
             }
         }
 
+        LaunchMark({ 0, 0, W, H });
+        const float go = LaunchPart(0.0f, 0.65f);
         // the rows: the open channel's, and the ones it is changing with
         for (int c = std::min(ncols - 1, m_xmb_col + 1); c >= std::max(0, m_xmb_col - 1); c--) {
             float yoff, ra;
@@ -2425,6 +2445,13 @@ namespace sl::menu::ui {
                 float x, y, w, h, al, lit;
                 NxPlace((float)i - at, x, y, w, h, al, lit);
                 al *= ra;
+                if (go > 0.0f) {   // launching: the panel comes to the middle, the rest fall back
+                    if (c == m_xmb_col && i == m_xmb_item) {
+                        const float gw = w * 1.4f, gh = h * 1.4f;
+                        x += ((W - gw) / 2 - x) * go; y += ((H - gh) / 2 - yoff - y) * go;
+                        w += (gw - w) * go; h += (gh - h) * go;
+                    } else { x += 520.0f * go; al *= 1.0f - go; }
+                }
                 if (al < 0.02f || x > W) continue;
                 NxePanel(m_items[items[i]], x, y + yoff, w, h, al, lit, c == m_xmb_col && i == m_xmb_item);
             }
@@ -2435,7 +2462,7 @@ namespace sl::menu::ui {
                 if (m_items[items[i]].kind != ItemKind::UserPage) continue;
                 float x, y, w, h, al, lit;
                 NxPlace((float)i - at, x, y, w, h, al, lit);
-                al *= ra;
+                al *= ra * (1.0f - go);
                 if (al < 0.02f) break;
                 const Uint8 A = (Uint8)(255.0f * al);
                 // The render is a square; the body is its lower ~58%, the feet near its foot.
@@ -2478,6 +2505,27 @@ namespace sl::menu::ui {
         DrawStatusHint({ {{"a"}, "Select"}, {{"y"}, "Search"}, {{"x"}, "Options"} });
     }
 
+    namespace {
+        constexpr int kNxLibX = kNxX - 8, kNxLibY = 268, kNxLibW = 520, kNxLibRowH = 44, kNxLibRows = 7;
+        float NxLibTop(float scroll, int n) {
+            return std::clamp(scroll - (kNxLibRows - 1) / 2.0f, 0.0f, (float)std::max(0, n - kNxLibRows));
+        }
+    }
+    int Menu::NxeLibPitch() const { return kNxLibRowH; }
+    int Menu::NxeLibRowAt(int x, int y, float scroll, int n) const {
+        const int y0 = kNxLibY + 8;
+        if (x < kNxLibX || x >= kNxLibX + kNxLibW || y < y0 || y >= y0 + std::min(n, kNxLibRows) * kNxLibRowH) return -1;
+        return (int)floorf(NxLibTop(scroll, n) + (float)(y - y0) / kNxLibRowH);
+    }
+    // The Show / Sort line: which of the two is under a point, or -1.
+    int Menu::NxeLibHdrAt(int x, int y) const {
+        for (int k = 0; k < 2; k++) {
+            const SDL_Rect &r = m_nxe_lib_hdr[k];
+            if (x >= r.x && x < r.x + r.w && y >= r.y - 6 && y < r.y + r.h + 4) return k;
+        }
+        return -1;
+    }
+
     // The Game Library: every game as a list on the grey sheet, the selected
     // one's panel beside it, and what to show and in which order above.
     void Menu::DrawNxeLibrary() {
@@ -2507,18 +2555,19 @@ namespace sl::menu::ui {
                     if (sk.highlight) m_gfx->Draw9(sk.highlight, x - 12, 226, w, 32, std::min(sk.b_highlight, 14), kWhite);
                     else m_gfx->FillRect(x - 12, 226, w, 32, SDL_Color{ 120, 180, 30, 255 });
                 }
+                m_nxe_lib_hdr[k] = SDL_Rect{ x - 12, 226, w, 32 };
                 MText(XF_Semi, 19, x, 230, on ? kWhite : WithAlpha(t.fg, 210), s.c_str());
                 x += w + 18;
             }
         }
 
         // The list.
-        constexpr int lx = kNxX - 8, ly = 268, lw = 520, rh = 44, rows = 7;
+        constexpr int lx = kNxLibX, ly = kNxLibY, lw = kNxLibW, rh = kNxLibRowH, rows = kNxLibRows;
         const int shown = std::max(1, std::min(n, rows));
         if (sk.panel) m_gfx->Draw9(sk.panel, lx, ly, lw, shown * rh + 16, sk.b_panel, kWhite);
         else m_gfx->FillRect(lx, ly, lw, shown * rh + 16, SDL_Color{ 60, 62, 66, 235 });
         m_metro_lib_scroll += ((float)m_metro_lib_cur - m_metro_lib_scroll) * 0.3f;
-        const float top = std::clamp(m_metro_lib_scroll - (rows - 1) / 2.0f, 0.0f, (float)std::max(0, n - rows));
+        const float top = NxLibTop(m_metro_lib_scroll, n);
         const SDL_Color plain = sk.has_list ? sk.list_text : kNxInk;
         const SDL_Color lit = sk.has_sel ? sk.list_sel : kWhite;
         if (!n) MText(XF_Semi, 21, lx + 22, ly + 18, plain, T("No games here"));

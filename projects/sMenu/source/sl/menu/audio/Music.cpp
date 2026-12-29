@@ -391,7 +391,7 @@ namespace sl::menu::audio {
         else if (m_index >= (int)m_tracks.size()) m_index = 0;
     }
 
-    void Music::PlayCurrent(double start_seconds) {
+    void Music::PlayCurrent(double start_seconds, int dir) {
         if (!m_ok || m_tracks.empty()) return;
         if (m_index < 0 || m_index >= (int)m_tracks.size()) m_index = 0;
 
@@ -399,7 +399,18 @@ namespace sl::menu::audio {
         MIX_SetTrackAudio(m_track, nullptr);
         if (m_music) { MIX_DestroyAudio(m_music); m_music = nullptr; }
         // Decoded as it plays (predecode off), like SDL2's Mix_Music was.
-        MIX_Audio *mus = MIX_LoadAudio(g_mixer, m_tracks[m_index].c_str(), false);
+        // A file that will not open is passed over, or the music would end there.
+        MIX_Audio *mus = nullptr;
+        for (size_t tries = 0; tries < m_tracks.size(); tries++) {
+            if ((mus = MIX_LoadAudio(g_mixer, m_tracks[m_index].c_str(), false))) break;
+            start_seconds = 0.0;
+            const int n = (int)m_tracks.size();
+            if (dir > 0 && m_index + 1 == n && m_repeat == RepeatOff && !m_shuffle) {
+                m_index = 0; m_pos = 0.0; m_enabled = false;   // that was the end of the list
+                return;
+            }
+            m_index = (m_index + dir + n) % n;
+        }
         if (!mus) { m_pos = 0.0; return; }
         m_music = mus;
         MIX_SetTrackAudio(m_track, mus);
@@ -487,7 +498,7 @@ namespace sl::menu::audio {
         // way every player's back button works.
         if (m_pos > 3.0 && m_music) { Seek(0.0); return; }
         m_index = (m_index + (int)m_tracks.size() - 1) % (int)m_tracks.size();
-        if (m_enabled) PlayCurrent(0.0);
+        if (m_enabled) PlayCurrent(0.0, -1);
         SaveState();
     }
 
@@ -560,17 +571,17 @@ namespace sl::menu::audio {
     void Music::LoadState() {
         FILE *fp = fopen(StatePath().c_str(), "r");
         if (!fp) return;
-        char line[64];
+        std::string text;
         std::string want;
-        while (fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
-            int v = 0; double d = 0; char buf[48];
+        while (cfg::ReadLine(fp, text)) {
+            char *line = text.data();
+            int v = 0; double d = 0;
             if (sscanf(line, "enabled=%d", &v) == 1)      m_enabled = (v != 0);
             else if (sscanf(line, "volume=%d", &v) == 1)  m_volume  = std::min(100, std::max(0, v));
             else if (sscanf(line, "shuffle=%d", &v) == 1) m_shuffle = (v != 0);
             else if (sscanf(line, "repeat=%d", &v) == 1)  m_repeat  = (Repeat)((unsigned)v % RepeatCount);
             else if (sscanf(line, "pos=%lf", &d) == 1)    m_pos     = (d > 0 ? d : 0);
-            else if (sscanf(line, "track=%47[^\n]", buf) == 1) want = buf;
+            else if (strncmp(line, "track=", 6) == 0)     want = line + 6;
         }
         fclose(fp);
         if (!want.empty())
@@ -580,7 +591,7 @@ namespace sl::menu::audio {
 
     void Music::SaveState() {
         cfg::EnsureDir();
-        FILE *fp = fopen(StatePath().c_str(), "w");
+        cfg::Writer fp(StatePath());
         if (!fp) return;
         fprintf(fp, "enabled=%d\n", m_enabled ? 1 : 0);
         fprintf(fp, "volume=%d\n",  m_volume);
@@ -589,7 +600,6 @@ namespace sl::menu::audio {
         fprintf(fp, "pos=%.2f\n",   m_pos);
         if (!m_tracks.empty() && m_index >= 0 && m_index < (int)m_tracks.size())
             fprintf(fp, "track=%s\n", BaseName(m_tracks[m_index]).c_str());
-        fclose(fp);
     }
 
 } // namespace sl::menu::audio

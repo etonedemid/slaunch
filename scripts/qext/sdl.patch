@@ -12,7 +12,7 @@ index a9800a076c..2c1a07cc02 100644
      SDL_DEKO3D_FN(void, dkCmdBufBindColorState, (DkCmdBuf obj, DkColorState const* state)) \
      SDL_DEKO3D_FN(void, dkCmdBufBindColorWriteState, (DkCmdBuf obj, DkColorWriteState const* state)) \
 diff --git a/src/render/deko3d/SDL_render_switch_deko3d.c b/src/render/deko3d/SDL_render_switch_deko3d.c
-index 67f40cd7ff..db4d77cd87 100644
+index 67f40cd7ff..df01693b60 100644
 --- a/src/render/deko3d/SDL_render_switch_deko3d.c
 +++ b/src/render/deko3d/SDL_render_switch_deko3d.c
 @@ -28,6 +28,8 @@
@@ -202,7 +202,7 @@ index 67f40cd7ff..db4d77cd87 100644
  }
  
  static bool StartDrawing(SWITCH_DEKO3D_RenderData *data)
-@@ -296,7 +360,10 @@ static bool StartDrawing(SWITCH_DEKO3D_RenderData *data)
+@@ -296,11 +360,18 @@ static bool StartDrawing(SWITCH_DEKO3D_RenderData *data)
          return SDL_SetError("dkQueueAcquireImage failed");
      }
      data->dk.dkCmdBufClear(data->cmdbuf);
@@ -214,7 +214,23 @@ index 67f40cd7ff..db4d77cd87 100644
      {
          const DkImageView *targets[1] = { &view };
          data->dk.dkCmdBufBindRenderTargets(data->cmdbuf, targets, 1, NULL);
-@@ -462,6 +529,7 @@ static bool SWITCH_DEKO3D_SupportsBlendMode(SDL_Renderer *renderer, SDL_BlendMod
+     }
++    // Once a frame, not for every draw: it throws the GPU's whole L2 away. The CPU
++    // writes textures, descriptors and vertices before the frame is submitted, so
++    // only what the GPU draws itself needs another one (SetRenderTarget, UploadBc1).
++    BindTexSets(data);
+     data->drawing = true;
+     data->viewport_dirty = true;
+     data->clip_dirty = true;
+@@ -330,7 +401,6 @@ static bool DrawVerts(SWITCH_DEKO3D_RenderData *data, SDL_BlendMode blend,
+     if (tex) {
+         DkVtxAttribState attribs[3];
+         DkVtxBufferState state[1];
+-        BindTexSets(data);
+         {
+             DkResHandle handle = dkMakeTextureHandle((uint32_t)tex->slot, 0);
+             data->dk.dkCmdBufBindTextures(data->cmdbuf, DkStage_Fragment, 0, &handle, 1);
+@@ -462,6 +532,7 @@ static bool SWITCH_DEKO3D_SupportsBlendMode(SDL_Renderer *renderer, SDL_BlendMod
  {
      (void)renderer;
      return blendMode == SDL_BLENDMODE_NONE || blendMode == SDL_BLENDMODE_BLEND ||
@@ -222,7 +238,7 @@ index 67f40cd7ff..db4d77cd87 100644
             blendMode == SDL_BLENDMODE_ADD || blendMode == SDL_BLENDMODE_MOD || blendMode == SDL_BLENDMODE_MUL;
  }
  
-@@ -527,6 +595,60 @@ static void UploadRows(SWITCH_DEKO3D_RenderData *data, SWITCH_DEKO3D_TextureData
+@@ -527,6 +598,60 @@ static void UploadRows(SWITCH_DEKO3D_RenderData *data, SWITCH_DEKO3D_TextureData
      }
  }
  
@@ -283,7 +299,7 @@ index 67f40cd7ff..db4d77cd87 100644
  static bool SWITCH_DEKO3D_CreateTexture(SDL_Renderer *renderer, SDL_Texture *texture, SDL_PropertiesID create_props)
  {
      SWITCH_DEKO3D_RenderData *data = (SWITCH_DEKO3D_RenderData *)renderer->internal;
-@@ -537,11 +659,9 @@ static bool SWITCH_DEKO3D_CreateTexture(SDL_Renderer *renderer, SDL_Texture *tex
+@@ -537,11 +662,9 @@ static bool SWITCH_DEKO3D_CreateTexture(SDL_Renderer *renderer, SDL_Texture *tex
      uint32_t sz, al;
      DkImageView view;
      bool direct;
@@ -297,7 +313,7 @@ index 67f40cd7ff..db4d77cd87 100644
      if (!FormatConvertible(texture->format, &direct)) {
          return SDL_Unsupported();
      }
-@@ -553,8 +673,8 @@ static bool SWITCH_DEKO3D_CreateTexture(SDL_Renderer *renderer, SDL_Texture *tex
+@@ -553,8 +676,8 @@ static bool SWITCH_DEKO3D_CreateTexture(SDL_Renderer *renderer, SDL_Texture *tex
      tex->slot = -1;
  
      dkImageLayoutMakerDefaults(&lm, data->device);
@@ -308,7 +324,7 @@ index 67f40cd7ff..db4d77cd87 100644
      lm.dimensions[0] = (uint32_t)texture->w;
      lm.dimensions[1] = (uint32_t)texture->h;
      data->dk.dkImageLayoutInitialize(&lay, &lm);
-@@ -563,21 +683,32 @@ static bool SWITCH_DEKO3D_CreateTexture(SDL_Renderer *renderer, SDL_Texture *tex
+@@ -563,21 +686,32 @@ static bool SWITCH_DEKO3D_CreateTexture(SDL_Renderer *renderer, SDL_Texture *tex
      sz = (sz + al - 1) & ~(al - 1);
      sz = (sz + 0xFFFu) & ~0xFFFu; // deko3d needs 4K-multiple blocks
      dkMemBlockMakerDefaults(&mm, data->device, sz);
@@ -343,7 +359,7 @@ index 67f40cd7ff..db4d77cd87 100644
              SDL_free(tex);
              return SDL_OutOfMemory();
          }
-@@ -587,12 +718,22 @@ static bool SWITCH_DEKO3D_CreateTexture(SDL_Renderer *renderer, SDL_Texture *tex
+@@ -587,12 +721,22 @@ static bool SWITCH_DEKO3D_CreateTexture(SDL_Renderer *renderer, SDL_Texture *tex
      if (tex->slot < 0) {
          SDL_free(tex->shadow);
          data->dk.dkMemBlockDestroy(tex->mem);
@@ -366,7 +382,7 @@ index 67f40cd7ff..db4d77cd87 100644
      return true;
  }
  
-@@ -664,13 +805,43 @@ static void SWITCH_DEKO3D_UnlockTexture(SDL_Renderer *renderer, SDL_Texture *tex
+@@ -664,13 +808,43 @@ static void SWITCH_DEKO3D_UnlockTexture(SDL_Renderer *renderer, SDL_Texture *tex
  
  static bool SWITCH_DEKO3D_SetRenderTarget(SDL_Renderer *renderer, SDL_Texture *texture)
  {
@@ -413,7 +429,37 @@ index 67f40cd7ff..db4d77cd87 100644
  static bool SWITCH_DEKO3D_QueueNoOp(SDL_Renderer *renderer, SDL_RenderCommand *cmd)
  {
      (void)renderer;
-@@ -740,7 +911,7 @@ static bool SWITCH_DEKO3D_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderComm
+@@ -716,6 +890,29 @@ static void SWITCH_DEKO3D_InvalidateCachedState(SDL_Renderer *renderer)
+     data->clip_dirty = true;
+ }
+ 
++// How many vertices one draw can take from *cmd on: the geometry after it that has the
++// same texture and blending, and its vertices right behind. Leaves *cmd at the last.
++static size_t MergeGeometry(SDL_RenderCommand **cmd)
++{
++    const SDL_RenderCommand *first = *cmd;
++    const size_t stride = first->data.draw.texture ? sizeof(SWITCH_DEKO3D_TexVtx) : sizeof(SWITCH_DEKO3D_ColorVtx);
++    size_t count = first->data.draw.count;
++    for (SDL_RenderCommand *next = first->next; next; next = next->next) {
++        if (next->command == SDL_RENDERCMD_NO_OP || next->command == SDL_RENDERCMD_SETDRAWCOLOR) {
++            continue; // neither does anything here
++        }
++        if (next->command != SDL_RENDERCMD_GEOMETRY ||
++            next->data.draw.texture != first->data.draw.texture ||
++            next->data.draw.blend != first->data.draw.blend ||
++            next->data.draw.first != first->data.draw.first + count * stride) {
++            break;
++        }
++        count += next->data.draw.count;
++        *cmd = next;
++    }
++    return count;
++}
++
+ static bool SWITCH_DEKO3D_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderCommand *cmd, void *vertices, size_t vertsize)
+ {
+     SWITCH_DEKO3D_RenderData *data = (SWITCH_DEKO3D_RenderData *)renderer->internal;
+@@ -740,7 +937,7 @@ static bool SWITCH_DEKO3D_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderComm
              DkGpuAddr gpu;
              SDL_FColor c = cmd->data.color.color;
              float scale = cmd->data.color.color_scale;
@@ -422,7 +468,7 @@ index 67f40cd7ff..db4d77cd87 100644
              DkScissor full;
              // draw fullscreen triangle to clear
              if (!StartDrawing(data)) {
-@@ -762,8 +933,9 @@ static bool SWITCH_DEKO3D_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderComm
+@@ -762,8 +959,9 @@ static bool SWITCH_DEKO3D_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderComm
              v[0].color.a = v[1].color.a = v[2].color.a = c.a;
              full.x = 0;
              full.y = 0;
@@ -434,7 +480,26 @@ index 67f40cd7ff..db4d77cd87 100644
              data->dk.dkCmdBufSetViewports(data->cmdbuf, 0,
                                            &(DkViewport){ 0.0f, 0.0f, W, H, 0.0f, 1.0f }, 1);
              data->viewport_dirty = true; // re-apply the viewport on the next draw
-@@ -865,12 +1037,17 @@ static void SWITCH_DEKO3D_DestroyTexture(SDL_Renderer *renderer, SDL_Texture *te
+@@ -813,15 +1011,15 @@ static bool SWITCH_DEKO3D_RunCommandQueue(SDL_Renderer *renderer, SDL_RenderComm
+             break;
+         case SDL_RENDERCMD_GEOMETRY: {
+             SWITCH_DEKO3D_TextureData *tex = NULL;
++            const void *verts = (const void *)cmd->data.draw.first;
+             if (cmd->data.draw.texture) {
+                 tex = (SWITCH_DEKO3D_TextureData *)cmd->data.draw.texture->internal;
+                 if (!tex) {
+                     return SDL_SetError("Texture not initialized");
+                 }
+             }
+-            if (!DrawVerts(data, cmd->data.draw.blend, tex,
+-                           (const void *)cmd->data.draw.first, cmd->data.draw.count,
+-                           DkPrimitive_Triangles)) {
++            const size_t count = MergeGeometry(&cmd);
++            if (!DrawVerts(data, cmd->data.draw.blend, tex, verts, count, DkPrimitive_Triangles)) {
+                 return false;
+             }
+             break;
+@@ -865,12 +1063,17 @@ static void SWITCH_DEKO3D_DestroyTexture(SDL_Renderer *renderer, SDL_Texture *te
      if (!tex) {
          return;
      }
@@ -458,7 +523,7 @@ index 67f40cd7ff..db4d77cd87 100644
      texture->internal = NULL;
  }
  
-@@ -880,7 +1057,9 @@ static void SWITCH_DEKO3D_Teardown(SWITCH_DEKO3D_RenderData *data)
+@@ -880,7 +1083,9 @@ static void SWITCH_DEKO3D_Teardown(SWITCH_DEKO3D_RenderData *data)
          return;
      }
      if (data->queue) {
@@ -469,7 +534,7 @@ index 67f40cd7ff..db4d77cd87 100644
          data->dk.dkQueueDestroy(data->queue);
          data->queue = NULL;
      }
-@@ -888,6 +1067,12 @@ static void SWITCH_DEKO3D_Teardown(SWITCH_DEKO3D_RenderData *data)
+@@ -888,6 +1093,12 @@ static void SWITCH_DEKO3D_Teardown(SWITCH_DEKO3D_RenderData *data)
          data->dk.dkCmdBufDestroy(data->cmdbuf);
          data->cmdbuf = NULL;
      }
@@ -482,7 +547,7 @@ index 67f40cd7ff..db4d77cd87 100644
      if (data->cmdMem) {
          data->dk.dkMemBlockDestroy(data->cmdMem);
          data->cmdMem = NULL;
-@@ -1079,6 +1264,8 @@ static bool SWITCH_DEKO3D_CreateRenderer(SDL_Renderer *renderer, SDL_Window *win
+@@ -1079,6 +1290,8 @@ static bool SWITCH_DEKO3D_CreateRenderer(SDL_Renderer *renderer, SDL_Window *win
          goto fail;
      }
      dkCmdBufMakerDefaults(&cbMk, data->device);
@@ -491,7 +556,7 @@ index 67f40cd7ff..db4d77cd87 100644
      data->cmdbuf = data->dk.dkCmdBufCreate(&cbMk);
      if (!data->cmdbuf) {
          SDL_SetError("dkCmdBufCreate failed");
-@@ -1161,6 +1348,7 @@ static bool SWITCH_DEKO3D_CreateRenderer(SDL_Renderer *renderer, SDL_Window *win
+@@ -1161,6 +1374,7 @@ static bool SWITCH_DEKO3D_CreateRenderer(SDL_Renderer *renderer, SDL_Window *win
      SDL_AddSupportedTextureFormat(renderer, SDL_PIXELFORMAT_BGRA8888);
  
      SDL_SetPointerProperty(SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_DEKO3D_NWINDOW_POINTER, nwindow);

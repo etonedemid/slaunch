@@ -35,6 +35,7 @@ namespace sl::menu::ui {
         const int center_y = kListCenterY; // centre row's vertical centre
         const int spacing  = kListSpacing; // gap between adjacent items
         const int span     = 7;           // items drawn on each side of centre
+        const float go     = LaunchPart(0.0f, 0.55f);   // launching: the others part, a bar runs along this one
 
         for (int off = -span; off <= span; off++) {
             int idx = (int)lroundf(m_scroll_pos) + off;
@@ -44,8 +45,8 @@ namespace sl::menu::ui {
             const float vdist = std::abs((float)idx - m_scroll_pos); // distance from centre
             const bool  big   = vdist < 0.5f;                        // the centred row
             const FontSize fs = big ? FontSize::Large : FontSize::Normal;
-            const Uint8 alpha = (Uint8)std::max(24.0f, 255.0f - vdist * 52.0f);
-            const int   y     = center_y + (int)((idx - m_scroll_pos) * spacing) - m_gfx->LineHeight(fs) / 2;
+            const Uint8 alpha = (Uint8)(std::max(24.0f, 255.0f - vdist * 52.0f) * (idx == m_cursor ? 1.0f : 1.0f - go));
+            const int   y     = center_y + (int)((idx - m_scroll_pos) * (spacing + 60 * go)) - m_gfx->LineHeight(fs) / 2;
             if (y < 90 || y > kHintY - 30) continue;
 
             const bool sel     = (idx == m_cursor);
@@ -67,6 +68,12 @@ namespace sl::menu::ui {
             }
 
             const int lh = m_gfx->LineHeight(fs);
+
+            if (sel) {
+                const SDL_Rect row{ 0, y - 6, gfx::Gfx::Width, lh + 12 };
+                LaunchMark(row);
+                if (go > 0.0f) m_gfx->FillRect(0, row.y, (int)(row.w * go), row.h, WithAlpha(t.accent, 60));
+            }
 
             // Small icon in the left margin (Left alignment only, so it never
             // clashes with centred/right-aligned text). Games use their cached
@@ -123,7 +130,7 @@ namespace sl::menu::ui {
         std::string line;
         if (const play::PlayInfo *pi = Play(m_items[m_cursor].app_id); pi && pi->seconds > 0)
             line = play::FormatPlaytime(pi->seconds) + "   " + play::FormatLastPlayed(pi->last_played);
-        TextOnline(FontSize::Small, gfx::Gfx::Width - 40, 150, t.dim, line, m_items[m_cursor], 1);
+        TextAligned(FontSize::Small, gfx::Gfx::Width - 40, 150, t.dim, line, 1);
 
         DrawStatusHint({ {{"a"}, "Select"}, {{"y"}, "Search"}, {{"x"}, "Options"} });
     }
@@ -166,16 +173,6 @@ namespace sl::menu::ui {
                 m_gfx->FillRect(x, y, size, size, WithAlpha(t.bg_bottom, (Uint8)(alpha * 180 / 255)));
             }
             m_gfx->FillRect(x, y, size, 3, WithAlpha(t.accent, alpha)); // accent strip
-        }
-        // The other games' counts, on their tiles. The selected one's is by its
-        // name, where its layout says the rest about it.
-        if (const int on = OnlineCount(it); on > 0 && size >= 96 && &it != &m_items[m_cursor]) {
-            char n[12];
-            snprintf(n, sizeof(n), "%d", on);
-            const int nw = m_gfx->TextWidth(gfx::FontSize::Small, n);
-            XbCard((float)x + 8, (float)y + 8, (float)nw + 34, 28.0f, 14.0f, 0.0f, SDL_Color{ 0, 0, 0, 160 }, alpha);
-            OnlineDot(x + 18, y + 17, 10, on, alpha);
-            m_gfx->Text(gfx::FontSize::Small, x + 34, y + 8, WithAlpha(SDL_Color{ 255, 255, 255, 255 }, alpha), n);
         }
         if (!icon) {                                 // no icon file: big initial
             char initial[2] = { it.name.empty() ? '?' : it.name[0], '\0' };
@@ -323,62 +320,5 @@ namespace sl::menu::ui {
         if (m_bd_old && f < 1.0f) m_gfx->DrawCover(m_bd_old, (Uint8)(strength * (1.0f - f)));
         if (m_bd_cur)             m_gfx->DrawCover(m_bd_cur, (Uint8)(strength * f));
         if (f >= 1.0f && m_bd_old) { m_gfx->FreeImage(m_bd_old); m_bd_old = nullptr; }
-    }
-    // Line mode: a horizontal cover carousel (EmulationStation style). The
-    // selected cover sits centred and full-size; neighbours shrink and fade with
-    // distance, and the whole strip eases toward the cursor.
-    void Menu::DrawMainLine() {
-        const Theme &t = m_theme.Current();
-        m_icons.SetScale(0);   // few large covers -> original resolution (crisp)
-        DrawSelectionBackdrop();
-        DrawTopBar(nullptr);
-
-        if (m_items.empty()) { DrawMainEmpty(); return; }
-
-        if (!ScrollBusy())   // a finger or a throw owns the scroll instead
-            m_scroll_pos += (m_cursor - m_scroll_pos) * 0.30f;
-        if (std::abs(m_cursor - m_scroll_pos) < 0.01f) m_scroll_pos = (float)m_cursor;
-
-        const int center_x = gfx::Gfx::Width / 2;
-        const int center_y = 300;         // vertical centre of the covers
-                                          // (room for the reflections below)
-        const int bigSize  = 240;         // selected cover edge length
-        const int spacing  = kLinePitch;  // horizontal gap between cover centres
-        const int span     = 5;           // covers drawn each side of centre
-
-        auto drawCover = [&](int off) {
-            int idx = (int)lroundf(m_scroll_pos) + off;
-            if (idx < 0 || idx >= (int)m_items.size()) return;
-
-            const float hdist = std::abs((float)idx - m_scroll_pos);
-            const float scale = std::max(0.55f, 1.0f - hdist * 0.18f);
-            const int   size  = (int)(bigSize * scale);
-            const Uint8 alpha = (Uint8)std::max(40.0f, 255.0f - hdist * 46.0f);
-            const int   cx    = center_x + (int)((idx - m_scroll_pos) * spacing);
-            const int   x     = cx - size / 2;
-            const int   y     = center_y - size / 2;
-            if (x + size < -40 || x > gfx::Gfx::Width + 40) return;
-
-            DrawAppTile(m_items[idx], x, y, size, idx == m_cursor, alpha, true);
-        };
-
-        // Paint each side from the outside in, then the centre cover last, so the
-        // enlarged selection always sits on top of its neighbours.
-        for (int d = span; d >= 1; d--) { drawCover(-d); drawCover(+d); }
-        drawCover(0);
-
-        // Selected title name + position, centred beneath the strip.
-        const MenuItem &sel = m_items[m_cursor];
-        const int name_y = center_y + bigSize / 2 + 70;   // over the fading reflection
-        m_gfx->TextCentered(FontSize::Large, center_x, name_y,
-                            t.accent, Ellipsize(sel.name, gfx::Gfx::Width - 160, FontSize::Large).c_str());
-        char pos[28];
-        snprintf(pos, sizeof(pos), "%d / %d", m_cursor + 1, (int)m_items.size());
-        // Position counters are optional; blanking the string here keeps
-        // the layout arithmetic below untouched.
-        if (!m_show_counter) pos[0] = '\0';
-        TextOnline(FontSize::Small, center_x, name_y + 48, t.dim, pos, sel, 0);
-
-        DrawStatusHint({ {{"a"}, "Select"}, {{"y"}, "Search"}, {{"x"}, "Options"} });
     }
 } // namespace sl::menu::ui

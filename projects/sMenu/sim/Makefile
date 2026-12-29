@@ -28,10 +28,14 @@ MENU_SRCS := \
 	$(MENU_DIR)/source/sl/menu/ui/Menu.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Touch.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_List.cpp \
+	$(MENU_DIR)/source/sl/menu/ui/Menu_Line.cpp \
+	$(MENU_DIR)/source/sl/menu/ui/Menu_Look.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Grid.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Shelf.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Xmb.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Xbox.cpp \
+	$(MENU_DIR)/source/sl/menu/ui/Menu_Entropy.cpp \
+	$(MENU_DIR)/source/sl/menu/ui/Menu_Launch.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Lock.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Update.cpp \
 	$(MENU_DIR)/source/sl/menu/ui/Menu_Flow.cpp \
@@ -50,6 +54,7 @@ MENU_SRCS := \
 	$(MENU_DIR)/source/sl/menu/audio/Sound.cpp \
 	$(MENU_DIR)/source/sl/menu/hb/Homebrew.cpp \
 	$(MENU_DIR)/source/sl/menu/hb/Shortcuts.cpp \
+	$(MENU_DIR)/source/sl/menu/hb/Vista.cpp \
 	$(MENU_DIR)/source/sl/menu/net/Http.cpp \
 	$(MENU_DIR)/source/sl/menu/net/Ota.cpp \
 	$(MENU_DIR)/source/sl/menu/net/ContentFilter.cpp \
@@ -66,6 +71,7 @@ MENU_SRCS := \
 
 SIM_SRCS  := \
 	$(SIM_DIR)src/main_sim.cpp \
+	$(SIM_DIR)src/sim_screens.cpp \
 	$(SIM_DIR)src/switch_stub.cpp \
 	$(SIM_DIR)src/win_path.cpp
 

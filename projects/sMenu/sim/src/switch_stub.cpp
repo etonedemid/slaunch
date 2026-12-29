@@ -3,6 +3,7 @@
 
 #include <switch.h>
 
+#include <atomic>
 #include <chrono>
 #include <ctime>
 #include <cstdio>
@@ -104,13 +105,23 @@ namespace simsw {
 // speed hardware does.
 extern "C" u64 armGetSystemTickFreq(void) { return 19200000ull; }
 
-extern "C" u64 armGetSystemTick(void) {
+static u64 RealTick() {
     using namespace std::chrono;
     static const steady_clock::time_point base = steady_clock::now();
     const u64 ns = (u64)duration_cast<nanoseconds>(steady_clock::now() - base).count();
     // ns * 19.2e6 / 1e9, done so the multiply cannot overflow after a long run.
     return (ns / 1000ull) * 192ull / 10ull;
 }
+// The clock can be stopped and moved by hand, to photograph an animation.
+static std::atomic<u64> g_tick_at{0};      // where it stands, 0: it runs
+static std::atomic<s64> g_tick_shift{0};
+extern "C" u64 armGetSystemTick(void) {
+    const u64 at = g_tick_at.load();
+    return at ? at : (u64)((s64)RealTick() + g_tick_shift.load());
+}
+void SimClockStop() { g_tick_at = armGetSystemTick(); }
+void SimClockStep(unsigned ms) { g_tick_at += (u64)ms * 19200ull; }
+void SimClockRun() { g_tick_shift = (s64)g_tick_at.load() - (s64)RealTick(); g_tick_at = 0; }
 
 extern "C" void fatalThrow(Result err) {
     fprintf(stderr, "[sim] fatalThrow(0x%08x) - the console would have crashed here\n",
@@ -305,9 +316,29 @@ extern "C" Result accountProfileGet(AccountProfile *p, void *userdata,
 }
 
 extern "C" Result accountProfileClose(AccountProfile *p) { (void)p; return 0; }
-// No account picture on a PC: the menu draws its placeholder.
-extern "C" Result accountProfileGetImageSize(AccountProfile *, u32 *out) { if (out) *out = 0; return SIM_UNSUPPORTED; }
-extern "C" Result accountProfileLoadImage(AccountProfile *, void *, size_t, u32 *out) { if (out) *out = 0; return SIM_UNSUPPORTED; }
+// The account's picture is slaunch/avatar.jpg on the simulated card; without
+// one the menu draws its placeholder.
+static std::vector<unsigned char> SimAvatar() {
+    std::vector<unsigned char> d;
+    if (FILE *f = fopen("sdmc:/slaunch/avatar.jpg", "rb")) {
+        unsigned char b[4096];
+        for (size_t n; (n = fread(b, 1, sizeof(b), f)) > 0;) d.insert(d.end(), b, b + n);
+        fclose(f);
+    }
+    return d;
+}
+extern "C" Result accountProfileGetImageSize(AccountProfile *, u32 *out) {
+    const auto d = SimAvatar();
+    if (out) *out = (u32)d.size();
+    return d.empty() ? SIM_UNSUPPORTED : 0;
+}
+extern "C" Result accountProfileLoadImage(AccountProfile *, void *buf, size_t len, u32 *out) {
+    const auto d = SimAvatar();
+    const size_t n = std::min(len, d.size());
+    if (buf && n) memcpy(buf, d.data(), n);
+    if (out) *out = (u32)n;
+    return n ? 0 : SIM_UNSUPPORTED;
+}
 
 // ---------------------------------------------------------------------------
 extern "C" Result nifmGetCurrentIpAddress(u32 *out) {

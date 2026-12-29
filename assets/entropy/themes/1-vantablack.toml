@@ -1,0 +1,6 @@
+name = "Vantablack"
+accent = "#8d8d8d"
+background = "#000000"
+foreground = "#ffffff"
+red = "#a4a4a4"
+sky = "#000000 #0a0a0a #1c1c1c #3c3c3c #6a6a6a #a4a4a4 #d0d0d0 #ffffff"

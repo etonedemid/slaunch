@@ -39,6 +39,7 @@ namespace sl::menu::ui {
     void Menu::LockLoad() {
         m_lock_on = false;
         m_lock_hash = 0;
+        cfg::Restore(kLockFile);
         if (FILE *f = fopen(kLockFile, "r")) {
             char line[64];
             int v;
@@ -54,10 +55,8 @@ namespace sl::menu::ui {
     }
 
     void Menu::LockSave() {
-        if (FILE *f = fopen(kLockFile, "w")) {
+        if (cfg::Writer f{ kLockFile })
             fprintf(f, "on=%d\ncode=%llx\n", m_lock_on ? 1 : 0, (unsigned long long)m_lock_hash);
-            fclose(f);
-        }
     }
 
     bool Menu::Lock(bool resume) {
@@ -135,6 +134,7 @@ namespace sl::menu::ui {
     // passcode marks of the console it is after.
     void Menu::DrawLock() {
         if (!Locked()) return;
+        if (m_ui_mode == UiMode::Entropy) { DrawEntropyLock(); return; }
         const int W = gfx::Gfx::Width, H = gfx::Gfx::Height;
         const float in = std::min(1.0f, Since(m_lock_since) / 0.25f);
         const Theme &t = m_theme.Current();
@@ -157,17 +157,17 @@ namespace sl::menu::ui {
         case UiMode::Shelf:
             if (m_shelf_ps) L = { false, { 0, 24, 70, 120 }, { 255, 255, 255, 255 }, { 200, 214, 236, 255 }, { 0, 112, 209, 255 }, Center, Dot };
             break;
-        case UiMode::List: case UiMode::Line: L.align = LeftLow; break;
+        case UiMode::List: L.align = LeftLow; break;
+        case UiMode::Line:   // the HOME Menu's own colours are not under a dark veil
+            L.veil = m_ln_colors == LC_White ? SDL_Color{ 255, 255, 255, 60 } : m_ln_colors == LC_Black ? SDL_Color{ 0, 0, 0, 40 } : L.veil;
+            break;
         default: break;
         }
 
         // The layout's own backdrop, then the veil, fading in together over
         // whatever the menu drew this frame.
         if (in < 1.0f) m_gfx->FillRect(0, 0, W, H, SDL_Color{ 0, 0, 0, (Uint8)(255 * in) });
-        if (in >= 1.0f) {
-            if (BladesUi()) DrawBladesFrame();
-            else            DrawBackground();
-        }
+        if (in >= 1.0f) DrawBackdrop();
         const Uint8 A = (Uint8)(255 * in);
         auto fade = [&](SDL_Color c) { c.a = (Uint8)(c.a * A / 255); return c; };
         m_gfx->FillRect(0, 0, W, H, fade(L.veil));

@@ -25,7 +25,7 @@ ARCH := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIC
 # to one faults (it took the menu down in sol2's first state, on hardware).
 # SDL-dlink's headers first; the satellite libraries' from the stage prefix.
 FLAGS := -idirafter ../../libs/discord -g -O2 -Wall -ffunction-sections -fdata-sections -fvisibility=default $(ARCH) \
-    -D__SWITCH__ -DSL_QEXT=1 -DSL_LIBNX_MASTER -DSL_VERSION=\"2.6.0\" -DSL_HAS_VIDEO=1 -DSL_HAS_NVTEGRA=1 \
+    -D__SWITCH__ -DSL_QEXT=1 -DSL_LIBNX_MASTER -DSL_VERSION=\"2.6.1\" -DSL_HAS_VIDEO=1 -DSL_HAS_NVTEGRA=1 \
     -D_longjmp=longjmp -D_setjmp=setjmp -DLUAI_MAXSTACK=1000000 -DLUA_32BITS -DLUAI_FUNC=extern \
     -I$(SDLDIR)/include -I$(SDL3_PREFIX)/include -I$(FFDIR)/include \
     -I$(LIBNX)/include -I$(PORTLIBS)/include -I$(SDLDIR)/extern/neko3d/include -I$(BUILD) \
@@ -87,7 +87,8 @@ $(BUILD)/o/crt0.o: $(QEXT_DIR)/menu/stub/crt0.s
 	@$(A64)gcc -g $(ARCH) -c $< -o $@
 
 # The effects' shaders, compiled for deko3d from the GLSL literals in these sources.
-FX_SOURCES := source/sl/menu/gfx/Gfx.cpp source/sl/menu/ui/Menu_Internal.hpp source/sl/menu/ui/Menu.cpp
+FX_SOURCES := source/sl/menu/gfx/Gfx.cpp source/sl/menu/ui/Menu_Internal.hpp source/sl/menu/ui/Menu.cpp \
+              source/sl/menu/ui/Menu_Deck.cpp source/sl/menu/ui/Menu_Metro.cpp
 $(BUILD)/fx_dksh.h: scripts/fx-spirv.py $(FX_SOURCES)
 	@mkdir -p $(BUILD)
 	@DEVKITPRO=$(DEVKITPRO) python3 scripts/fx-spirv.py --dksh $@ $(FX_SOURCES)

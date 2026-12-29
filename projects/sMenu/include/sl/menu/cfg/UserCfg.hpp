@@ -1,6 +1,8 @@
 #pragma once
 #include <switch.h>
+#include <cstdio>
 #include <string>
+#include <sl/menu/cfg/Writer.hpp>
 
 // Per-account configuration paths.
 //

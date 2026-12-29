@@ -2,6 +2,8 @@
 #include <map>
 #include <switch.h>
 #include <sl/os/Applications.hpp>
+#include <sl/menu/ui/FileJob.hpp>
+#include <sl/menu/ui/Cases.hpp>
 #include <sl/menu/ui/Theme.hpp>
 #include <sl/menu/gfx/Gfx.hpp>
 #include <sl/menu/gfx/IconCache.hpp>
@@ -10,8 +12,8 @@
 #include <sl/menu/audio/Sound.hpp>
 #include <sl/menu/hb/Homebrew.hpp>
 #include <sl/menu/hb/Shortcuts.hpp>
+#include <sl/menu/hb/Vista.hpp>
 #include <sl/menu/play/PlayStats.hpp>
-#include <sl/menu/play/Nextendo.hpp>
 #include <sl/menu/widgets/Widgets.hpp>
 #include <sl/menu/news/News.hpp>
 #include <sl/menu/dbg/Debug.hpp>
@@ -100,8 +102,9 @@ namespace sl::menu::ui {
     // persisted by number. Metro is the Xbox 360's last dashboard: pivot tabs
     // over panels of tiles, a card view of the library and the Guide on HOME.
     // Cover (one big cover at a time) is retired; its number stays taken, and
-    // a saved Cover opens as Line.
-    enum class UiMode { List, Line, Grid, Cover, Shelf, XMB, Flow, Deck, Metro, Blades, NXE, Count };
+    // a saved Cover opens as Line. Entropy is the desktop of that name on the
+    // HOME Menu's arrangement (Menu_Entropy.cpp).
+    enum class UiMode { List, Line, Grid, Cover, Shelf, XMB, Flow, Deck, Metro, Blades, NXE, Entropy, Count };
     // The next layout to choose, `dir` steps along, past the retired one.
     inline UiMode StepUiMode(UiMode m, int dir) {
         const int n = (int)UiMode::Count;
@@ -140,6 +143,10 @@ namespace sl::menu::ui {
         bool        needs_update;
     };
 
+    // What a list row shows besides its words: a colour, that it deletes, that it
+    // does nothing just now, that it is the one playing.
+    struct RowMark { bool swatch = false, danger = false, off = false, hot = false; SDL_Color col{}; };
+
     class Menu {
     public:
         enum class Action {
@@ -157,6 +164,10 @@ namespace sl::menu::ui {
         // falls back to the quoted path the way hbmenu does.
         const std::string &HomebrewArgv() const { return m_hb_launch_argv; }
         u64 HomebrewDonor() const { return m_hb_donor; }
+        // The Vita game a LaunchApp is for, when the title is Vista's icon.
+        const std::string &VitaGame() const { return m_vita_game; }
+        // Looks for games Vista installed or removed; cheap when nothing changed.
+        void RefreshVita();
 
         // Payload to chainload, valid when OnButton returns PowerPayload.
         const std::string &PayloadPath() const { return m_payload_path; }
@@ -196,6 +207,7 @@ namespace sl::menu::ui {
         // and double-tap-to-launch on the main screen. Returns an action (e.g.
         // LaunchApp) the same way OnButton does.
         Action OnTouch(int phase, int x, int y, u64 &out_app_id);
+        Action TouchScreen(int phase, int x, int y, u64 &out_app_id);   // what is under the hints and pop-ups
 
         // The physical HOME button (main.cpp polls hidsys for it and calls
         // this on a fresh press; see its own comment there for why this is
@@ -212,6 +224,9 @@ namespace sl::menu::ui {
         void MemoryLow() { m_mem_low = true; }   // new failed: drop every cache it can
         bool Lock(bool resume);
         bool Locked() const { return m_locked || m_lock_mode != 0; }
+#ifdef SL_SIMULATOR
+        bool SimOpen(const std::string &name);   // sim/src/sim_screens.cpp
+#endif
 #ifdef SL_QEXT
         void ShowPendingError() { ShowPowerError(); }   // the menu is not restarted to show it
 #endif
@@ -222,7 +237,16 @@ namespace sl::menu::ui {
         void ClearSuspendedApp();
         // HOME pressed while a game had the screen, and the game still runs:
         // Metro's Guide comes up over it (issue #36).
-        void OnHomeFromGame();
+        // `frame` is the game's last picture, when there is one; the menu takes it.
+        void OnHomeFromGame(SDL_Surface *frame = nullptr);
+        // The same in two steps, for the loader runs the menu some frames before
+        // the screen is its own: HomePressed while the game is still on it, then
+        // OnHomeOpen. Until that the menu only shows the game's picture, and does
+        // nothing with buttons meant for the game.
+        void HomePressed(SDL_Surface *frame) { m_return_hold = true; OnHomeFromGame(frame); }
+        void OnHomeOpen();
+        void OnGameEnded() { StartReturn(nullptr); }   // it ended by itself
+        bool WantsHomeFrame() const;
 
         // The daemon signals this when the SD card is pulled out while powered on.
         // The menu then shows a full-screen warning until the daemon reboots (all
@@ -273,7 +297,8 @@ namespace sl::menu::ui {
                             Discord,
                             MiiPicker };
         enum class Dialog { None, ConfirmCloseForLaunch, ConfirmCloseGame, ConfirmPower,
-                            ConfirmRetroArch, ConfirmDelete, ConfirmUpdate,
+                            ConfirmRetroArch, ConfirmDelete, ConfirmThemeDelete, ConfirmUpdate,
+                            ConfirmForget, ConfirmSignOut,
                             ConfirmImport, ConfirmImportDiscord, ConfirmUninstall,
                             CrashReport,    // a notice: one OK, no choice
                             ImportDone };   // a notice too, whose OK restarts the menu
@@ -319,6 +344,7 @@ namespace sl::menu::ui {
         // a tap gets the same PlayButtonSfx() cue a button press does. See the
         // definition for why this is split out of OnButton.
         Action DispatchButton(Btn b, u64 &out_app_id);
+        Action RouteButton(Btn b, u64 &out_app_id);   // the routing alone, without the sound
 
         Action OnButtonOobe(Btn b);
         Action OnButtonMain(Btn b, u64 &out_app_id);
@@ -339,7 +365,10 @@ namespace sl::menu::ui {
         Action OnButtonNetwork(Btn b);
         // Bluetooth: the radio, and pairing audio devices (headphones,
         // speakers). Controllers pair through the Controllers entry.
-        struct BtDevice { BtdrvAddress addr; std::string name; bool connected = false; };
+        struct BtDevice {
+            BtdrvAddress addr; std::string name; bool connected = false;
+            std::string Label() const;   // its name, or its address if it has none
+        };
         struct BtStatus {
             bool ok = false;           // btm:sys available
             bool audio = false;        // 13.0.0+: audio devices can be paired
@@ -347,6 +376,7 @@ namespace sl::menu::ui {
             std::vector<BtDevice> paired, found;
         };
         BtStatus m_bt{};
+        BtdrvAddress m_bt_forget{};   // the one the dialog asks about
         int      m_bt_cursor = 0;
         u64      m_bt_tick = 0;
         bool     m_bt_init = false;
@@ -479,6 +509,10 @@ namespace sl::menu::ui {
         std::atomic<bool> m_ota_finished{false}, m_ota_ok{false};
         u64    m_ota_tick = 0;            // when it opened, for the animations
         int    m_about_scroll  = 0;       // first visible changelog line in About
+        struct AboutLine { bool head; std::string text; };
+        std::vector<AboutLine> m_about_lines;     // the changelog as drawn: long lines wrapped
+        std::string            m_about_lines_for; // the language, font and width that is for
+        const std::vector<AboutLine> &AboutLines();
         // Anonymous online count (opt-out, Theming). While the menu is up it
         // posts a random install id and the version every few minutes; the
         // server only counts distinct ids. Nothing else is sent.
@@ -489,22 +523,9 @@ namespace sl::menu::ui {
         std::atomic<bool> m_ping_done{false};
         u64    m_ping_tick    = 0;
         bool   m_online_count = true;     // setting (persisted)
-        // Nextendo's players online per title, refreshed every few minutes.
-        static void PlayersTrampoline(void *self);
-        void   PollPlayers();
-        // Nextendo's count for a game: -1 when it is not tracked or counts are off.
-        int    OnlineCount(const MenuItem &it) const;
-        void   OnlineDot(int x, int y, int d, int n, Uint8 a);   // green, grey when nobody is on
         // A layout's small line about the selected game (its counter, play
-        // time...) with "* N online" after it, the two as one group: align -1
-        // starts at x, 0 centres on it, 1 ends there. Just `pre` when untracked.
-        void   TextOnline(gfx::FontSize fs, int x, int y, SDL_Color c, const std::string &pre,
-                          const MenuItem &it, int align = -1);
-        Thread m_players_thread{};
-        bool   m_players_running = false;
-        std::atomic<bool> m_players_done{false};
-        u64    m_players_tick = 0;
-        bool   m_nextendo_players = false; // setting (persisted): contacts nextendo.network, so opt-in
+        // time...): align -1 starts at x, 0 centers on it, 1 ends there.
+        void   TextAligned(gfx::FontSize fs, int x, int y, SDL_Color c, const std::string &s, int align = -1);
         bool   m_discord_alerts = true;    // setting (persisted): connect at start for DM/mention banners
         bool   m_discord_game_alerts = true; // setting (persisted): those banners over a running game too
         bool   m_discord_rpc = true;       // setting (persisted): "Playing <game>" on Discord
@@ -520,7 +541,6 @@ namespace sl::menu::ui {
         void   PickArtFile(int kind);                    // kArtKinds index
         void   ApplyArtFile(const std::string &src);     // copy it into custom/<id>/
         void   DropArtFor(u64 id);                       // forget every cached picture of a game
-        std::map<u64, int> m_players, m_players_result;
 #ifdef SL_QEXT
         struct DiscordUi *m_dc = nullptr;  // Menu_Discord.cpp
         void   OpenDiscord();
@@ -542,6 +562,8 @@ namespace sl::menu::ui {
                            const std::string &alt = "");
         void   DiscordAttach(const std::string &path);   // a file picked in Files
         void   OnTouchDiscord(int phase, int x, int y);
+        void   DiscordSignOut();
+        bool   DiscordDrags() const;   // a finger going down does nothing yet
         // Text with its emoji drawn as pictures, cut to maxw with "..." (0: no cut);
         // returns the width drawn. Everything Discord names goes through it.
         int    DiscordText(gfx::FontSize fs, int x, int y, SDL_Color c, const std::string &text, int maxw = 0);
@@ -565,7 +587,14 @@ namespace sl::menu::ui {
         Action OnButtonWidgets(Btn b);
         Action OnButtonWidgetOptions(Btn b);
         Action OnButtonMusic(Btn b);
-        Action OnButtonHomebrew(Btn b);
+        Action OnButtonHomebrew(Btn b, u64 &out_app_id);
+        // Starts a title, or goes back to it if it is the one running. `vita`: the
+        // game Vista's icon starts into. `bounce`: Flow and Metro animate it first.
+        Action LaunchTitle(u64 id, const std::string &vita, bool bounce, u64 &out_app_id);
+        // Starts a .nro as an application if a donor is set, else as an applet;
+        // Vista and its games as titles, which is the only way they run.
+        Action LaunchNro(const std::string &path, const std::string &argv, bool applet,
+                         bool bounce, u64 &out_app_id);
         void OpenHomebrewBrowser();       // scan (lazily) + show the .nro list
 
         // Album (screenshot browser)
@@ -645,7 +674,7 @@ namespace sl::menu::ui {
         // touch. Deck, Metro and Blades place them themselves, or not at all.
         bool WidgetsFloat() const {
             return m_deferred_joined && m_widgets.AnyEnabled() && m_ui_mode != UiMode::Deck &&
-                   m_ui_mode != UiMode::Metro && m_ui_mode != UiMode::Blades;
+                   m_ui_mode != UiMode::Metro && m_ui_mode != UiMode::Blades && m_ui_mode != UiMode::Entropy;
         }
         void AddWidgetTile(int widget_index);
         // By value: it rebuilds the entry list, which is where the caller's
@@ -775,6 +804,8 @@ namespace sl::menu::ui {
         std::string Ellipsize(const std::string &s, int maxw, gfx::FontSize fs) const;
 
         void DrawBackground();
+        void DrawThemeBackdrop();
+        void DrawBackdrop();   // the same, for a picture that stands on its own: Blades' too
         void DrawTopBar(const char *center_title);
         // XMB header: title hard left, clock and battery hard right. Takes an
         // already-localized title, since its two callers get theirs from
@@ -981,6 +1012,14 @@ namespace sl::menu::ui {
         // title with no cover costs one failed open rather than one per frame.
         std::unordered_map<u64, SDL_Texture *> m_covers;
         SDL_Texture *FlowCover(const MenuItem &it);
+        SDL_Texture *FlowArt(const MenuItem &it);
+        // An entry's box in Flow: half its size, its middle's height, and what it is.
+        struct FlowBox { float half_w, half_h, depth, y; GameCase box; };
+        FlowBox FlowBoxFor(const MenuItem &it) const;
+        // The name printed on a box that has no picture at all.
+        SDL_Texture *FlowTitle(const MenuItem &it);
+        std::unordered_map<std::string, SDL_Texture *> m_flow_titles;
+        const GameCase &SystemCase(const std::string &system) const;
         // Deck's hero tile, keyed and cached the same way (a null entry for a
         // miss included) but a different file and a different crop - see
         // HeroArt's own definition, Menu_Deck.cpp.
@@ -1163,8 +1202,8 @@ namespace sl::menu::ui {
         bool        RawgKeyPresent();
 
         // launch animation
-        // A short bounce on the chosen case before Flow hands off, so launching
-        // reads as a deliberate act rather than the picture vanishing.
+        // Each layout has its own (Menu_Launch.cpp), so launching reads as a
+        // deliberate act rather than the picture vanishing.
         // Appear fade, the mirror of the launch fade. The menu comes up over
         // whatever was on screen - usually the game you just left - so starting
         // black and lifting reads as the menu arriving rather than as a cut. It
@@ -1196,9 +1235,39 @@ namespace sl::menu::ui {
         Action m_launch_action = Action::None;
         Action m_pending_action = Action::None; // waiting for the host to take it
         u64    m_pending_id     = 0;
+        bool   m_launch_anim   = true;          // Theming > Launch animation
+        // Where the selected entry stands, and its picture in this frame: a
+        // layout says so as it draws it, and its animation starts from there.
+        SDL_Rect     m_launch_from{};
+        SDL_Texture *m_launch_art = nullptr;
+        void   LaunchMark(const SDL_Rect &r, SDL_Texture *art = nullptr);
         void   StartLaunchAnim(Action a, u64 app_id);
+        int    LaunchMs() const;
         // Progress 0..1, or -1 when no animation is running.
         float  LaunchAnimT() const;
+        // How far it is between two points of that, eased; 0 when none is running.
+        float  LaunchPart(float from, float to) const;
+        void   DrawLaunch();
+        // Coming back from a game: the same animation backwards, out of the
+        // game's last picture (or black). It begins once the layout has settled
+        // on the entry, which the picture covers; without one, only that fades.
+        enum class Return { Off, Settle, Play, Fade };
+        Return       m_return = Return::Off;
+        float        m_return_p = 0.0f;
+        u64          m_return_prev = 0;
+        bool         m_return_hold = false;         // HomePressed, and not OnHomeOpen yet
+        int          m_return_frames = 0;
+        SDL_Rect     m_return_seen{};
+        SDL_Texture *m_return_pic = nullptr;
+        std::string  m_left_key;                    // what was started last
+        bool   Launching() const { return m_launch_tick != 0 || m_return == Return::Play; }
+        void   StartReturn(SDL_Surface *frame);
+        void   PollReturn();
+        void   DrawLeft(float a);                   // the game's picture, or black
+        void   LaunchTile(const MenuItem &it);      // Grid
+        void   LaunchCapsule(const MenuItem &it);   // Deck
+        void   DrawBladesLaunch();
+        void   DrawEntropyLaunch(float t);
 
         // cover picker
         // Name matching picks one grid out of however many SteamGridDB holds,
@@ -1297,11 +1366,77 @@ namespace sl::menu::ui {
         SDL_Texture *HintIcon(const char *name);
         void DrawOptions();
         const char *OptionsTitle() const;   // the submenu's name, or the item's
+        const char *m_options_name = nullptr;   // ...or this: Files' actions, shown as options
         // A rounded, shadowed panel (a plain rectangle where cards cannot draw).
         void PanelCard(float x, float y, float w, float h, float r, float sh, SDL_Color fill, Uint8 a = 255);
+        // How each layout draws its menus (Menu_Look.cpp).
+        enum class Look { List, Line, Grid, Shelf, ShelfPs, Flow, Deck, XMB, Metro, Blades, NXE, Entropy };
+        Look MenuLook() const;
+        bool ThemeSubject() const;          // a theme is picked or edited here
+        bool OwnColours() const;            // the layout draws in its own colours, not the theme's
+        bool SplitView() const;             // the layout on the left, the theme itself on the right...
+        static constexpr int kSplitX = 880; // ...from here on
+        int  ScreenRight() const { return SplitView() ? kSplitX : gfx::Gfx::Width; }
+        void DrawLayoutBackdrop();
+        void DrawThemeSample();
+        const char *LayoutFace();           // Metro's, Blades' or NXE's letters
+        void GradH(int x, int y, int w, int h, SDL_Color a, SDL_Color b);   // from a on the left to b on the right
+        void LkOutline(const SDL_Rect &r, int px, SDL_Color c);
+        void LkBeam(int cx, int y, int w, int h, SDL_Color c, Uint8 a);
+        void LkSpan(int &l, int &r) const;  // where a screen's contents go, across
+        void LkPlate(const SDL_Rect &r, Uint8 a = 255);     // what a row not picked stands on
+        void LkPick(const SDL_Rect &r, Uint8 a = 255);      // the selection
+        SDL_Color LkInk(bool sel);          // the words on a row...
+        SDL_Color LkSoft(bool sel);         // ...and the quieter ones beside them
+        void LkSheet(const SDL_Rect &r);    // the glass a block of a screen stands on, where the look has it
+        void LkBar(const SDL_Rect &r, float f, bool boxed = false, Uint8 a = 255);
+        void LkBox(const SDL_Rect &r, Uint8 a = 255);   // floats over a screen: a copy going on, a cable
+        SDL_Color LkBoxInk(bool soft);
+        bool LkMiddle() const;              // the look sets its words round the middle, not from the left
+        bool PickLow() const { return MenuLook() >= Look::Metro || MenuLook() == Look::Line; }   // the cover picker ends above a legend that sits higher
+        void LkFrame(const SDL_Rect &r);    // round a picture that is picked
+        void LkField(const SDL_Rect &r);    // where text is typed
+        SDL_Color LkFieldInk(bool hint);
+        void LkKey(const SDL_Rect &r, const char *label, bool sel, bool on, bool wide);
+        void LkScroll(int x, int y, int h, float top, int rows, int n);
+        void LkSwatch(int x, int cy, SDL_Color c, SDL_Color edge, Uint8 a);
+        // What a list row shows besides its words, set just before DrawCarousel.
+        using RowMark = ui::RowMark;
+        std::vector<RowMark> m_row_marks;
+        RowMark MarkAt(int i) const;
+        void LkWords(const SDL_Rect &r, const std::string &label, const std::string &value, bool sel, Uint8 a,
+                     const RowMark &mk = RowMark{}, gfx::FontSize fs = gfx::FontSize::Normal);
+        void LkTitle(const char *s);
+        void LkSub(const std::string &s, bool path = false);   // the line that goes with the title
+        int  m_lk_title_end = 0;
+        void LkNotice(const std::string &msg, const std::string &sub = std::string());
+        struct PageGeo { int x = 0, y = 0, w = 0, pitch = 0, h = 0, rows = 0; };
+        PageGeo LkPage() const;
+        int  PageRows(int full) const;
+        static float PageTop(float scroll, int n, int rows);
+        float LkWheel(float d) const;
+        int  LkListRowAt(int x, int y, float scroll, int n) const;
+        static constexpr int kAlbumRows = 9, kAlbumPitch = 44;
+        float AlbumTop() const;             // the album row at the top of its list
+        void LkList(const std::vector<std::string> &labels, const std::vector<std::string> &values, int cursor, float &scroll);
+        void LkOptions();
+        void LkDialog();
+        void LkToast(float e, Uint8 a);
+        void XbPick(const SDL_Rect &r, Uint8 a);   // Blades' and NXE's own (Menu_Xbox.cpp)
+        void XbSheet(const SDL_Rect &r);
+        SDL_Color XbInk(bool sel);
+        int  PickerX() const { return ScreenRight() / 2 - 300; }   // the colour picker's sliders
         void DrawStatusToast();             // SetStatus's message, in the layout's own style
         void DrawTheming();
         std::vector<int> ThemingRows() const;   // visible Theming rows
+        std::vector<int> EditorRows() const;    // visible theme editor rows
+        void BackToTheming(int row);            // to Theming, on this TH_ row
+        void RebuildKeep();                     // RebuildItems, staying on the same entry
+        bool m_used = false;                     // a button or a finger has been at the menu
+        int  NxeLibRowAt(int x, int y, float scroll, int n) const;   // NXE's Game Library: the row under a point, or -1
+        int  NxeLibHdrAt(int x, int y) const;
+        int  NxeLibPitch() const;
+        SDL_Rect m_nxe_lib_hdr[2] = {};         // its Show and Sort, as drawn
         bool SgdbKeyPresent();                  // loads the key on first ask
         // SteamGridDB will actually be asked: switched on and given a key.
         bool SgdbActive() { return m_sgdb_enabled && SgdbKeyPresent(); }
@@ -1417,6 +1552,7 @@ namespace sl::menu::ui {
 
         Screen m_screen = Screen::Main;
         Dialog m_dialog = Dialog::None;
+        bool   m_dialog_legend = false;   // its own legend is being drawn, in place of the screen's
 
         // Screen-transition fade: Render() compares m_screen against
         // m_screen_seen every frame, and a mismatch (however m_screen got
@@ -1497,8 +1633,14 @@ namespace sl::menu::ui {
         // four for the mosaic face (built lazily, rebuilt as icons stream in).
         struct FolderArt { std::vector<MenuItem> peek; int count = 0;
                            SDL_Texture *tex = nullptr; int have = 0; SDL_Color plate{};
-                           int covers = -1; };   // members drawn by their box art (-1: built from icons)
+                           int covers = -1;      // members drawn by their box art (-1: built from icons)
+                           bool done = false; };  // nothing left to wait for
         std::unordered_map<std::string, FolderArt> m_folder_art;
+        // The one folder that may ask for its members' covers this frame. They
+        // are large, and together only until its face is made.
+        std::string m_face_slot;
+        void KeepFaceCovers(std::unordered_set<u64> &ids) const;
+        void StaleFaces();   // a picture changed: every folder looks at its members again
         std::vector<MenuItem> m_tucked;       // games filed in folders (Random still picks them)
         // Hidden games (ItemKeys, per user); Theming > Show hidden brings them back.
         std::unordered_set<std::string> m_hidden;
@@ -1507,6 +1649,8 @@ namespace sl::menu::ui {
         void SaveHidden();
         // A game's or homebrew's icon, or a folder's mosaic; nullptr otherwise.
         SDL_Texture *ItemArt(const MenuItem &it);
+        bool   ArtComing(const MenuItem &it);
+        void   HomeAhead(int first, int last);
     public:
         // Started after repeated crashes: no Lua widgets this run.
         void SetSafeMode(bool on) { m_safe_mode = on; }
@@ -1521,7 +1665,7 @@ namespace sl::menu::ui {
         bool m_memtrace_on   = false;
         u64  m_memtrace_tick = 0;
         void OpenSearch();   // built-in keyboard, seeded with the current filter
-        static bool ContainsFold(const std::string &hay, const std::string &needle);
+        bool SearchListsEntries() const;   // Files, Music and the like, not only games
         int  ShelfTileW() const { return m_shelf_vertical ? 152 : 208; }
         int  ShelfTileH() const { return m_shelf_vertical ? 228 : 208; }
         int  ShelfPitch() const { return ShelfTileW() + kShelfGapPx; }
@@ -1573,6 +1717,15 @@ namespace sl::menu::ui {
         // Art for a shortcut lives outside the icon cache (RetroArch's own
         // thumbnails), so the cache is handed this to resolve those keys.
         std::unordered_map<u64, std::string> m_shortcut_art;
+        void IndexShortcutArt();
+        // Vista's games, listed whenever there are any: read by the deferred
+        // worker into m_vita_scan, then kept current by RefreshVita.
+        std::vector<hb::Shortcut> m_vita, m_vita_scan;
+        // Width / height of the box art seen: by hb_icon, and the last one by
+        // system, for a game with no art or whose art has not loaded yet.
+        std::unordered_map<u64, float> m_box_aspect;
+        std::unordered_map<std::string, float> m_system_aspect;
+        mutable std::unordered_map<std::string, GameCase> m_system_case;   // CaseForSystem's answers
         void AdoptShortcuts(std::vector<hb::Shortcut> &&found);
 
         // Pinned-homebrew resolve (name + icon) also runs on a worker so it never
@@ -1588,6 +1741,9 @@ namespace sl::menu::ui {
         std::unordered_map<std::string, SDL_Texture*> m_hint_icons; // button-prompt glyphs
         std::vector<std::pair<u64, std::string>> m_names; // app_id -> custom name
         int  m_theming_cursor = 0;
+        // What Theming's rows show of the system's and the card's settings,
+        // asked for when the screen opens and after every change.
+        struct { std::string sleep, sleep_tv, auto_user; bool ask_user = false, stale = true; } m_th_asked;
         bool m_jumped_to_suspended = false;
         // Set when the deferred worker is *started*, not when it finishes - it
         // gates the play-stats query, which is its own worker and is happy to
@@ -1696,7 +1852,7 @@ namespace sl::menu::ui {
         bool         m_oobe_prev_tried[(int)UiMode::Count] = {};
         SDL_Texture *OobePreview(int mode);
         void         FreeOobePreviews();
-        std::vector<std::string> WrapText(gfx::FontSize fs, const std::string &text, int width);
+        std::vector<std::string> WrapText(gfx::FontSize fs, const std::string &text, int width, int max = 0);
         // Animated position of the setup step row, which is drawn as an XMB
         // category row; it lags m_oobe_step so advancing a step slides.
         float m_oobe_scroll  = 0.0f;
@@ -1704,13 +1860,15 @@ namespace sl::menu::ui {
         // Music + Widgets submenus
         // File manager (Menu_Files.cpp)
         struct FmEntry { std::string name; bool dir = false; long long size = -1; };
-        enum class FmOp { None, Copy, Move, Delete };
+        using FmOp = FileJob::Op;
         enum class FmAction { Copy, Cut, Paste, Rename, Delete, NewFolder, AddToMenu, RemoveFromMenu };
         std::string            m_fm_path;
         std::vector<FmEntry>   m_fm_list;
         int                    m_fm_cursor = 0;
         float                  m_fm_scroll = 0.0f;
         bool                   m_fm_menu_open = false;
+        std::string            m_fm_target;            // what the open question or keyboard is about
+        bool                   m_fm_stale = false;     // the folder changed behind the list
         int                    m_fm_menu_cursor = 0;
         std::string            m_fm_clip;             // copied / cut path, or empty
         bool                   m_fm_clip_cut = false;
@@ -1720,31 +1878,30 @@ namespace sl::menu::ui {
         bool                   m_fm_running = false, m_fm_ok = false;
         FmOp                   m_fm_op = FmOp::None;
         std::string            m_fm_src, m_fm_dst;
-        std::atomic<bool>      m_fm_done{false}, m_fm_cancel{false};
-        std::atomic<u64>       m_fm_done_bytes{0}, m_fm_total_bytes{0};
+        FileJob                m_fm_job;
+        std::atomic<bool>      m_fm_done{false};
         void   OpenFileManager();
         void   FmScan();
+        void   FmRescan();   // the same folder again, keeping the entry you are on
         void   FmGo(const std::string &path, const std::string &select);
         void   FmStart(FmOp op, const std::string &src, const std::string &dst);
         void   FmPoll();
-        bool   FmCopyTree(const std::string &src, const std::string &dst);
-        bool   FmDeleteTree(const std::string &p);
         static void FmWorkerTrampoline(void *self);
         std::vector<FmAction> FmActions() const;
         static const char *FmActionName(FmAction a);
         void   FmDo(FmAction a);
         void   FmKeyboardDone(bool rename, const std::string &text);
         void   FmConfirmDelete();
-        Action OnButtonFiles(Btn b);
-        void   OnTouchFiles(int x, int y);
+        Action OnButtonFiles(Btn b, u64 &out_app_id);
+        int    FmRowAt(int y) const;            // the row at a height, or -1
         void   DrawFiles();
 
         int   m_music_cursor = 0;       // selected row of the music library
         float m_music_scroll = 0.0f;    // list position, chasing the cursor
         bool  m_from_theming_music = false;   // B goes back to Theming, not home
         void  OpenMusicPlayer(bool from_theming);
-        void  OnTouchMusic(int x, int y);
-        void  OnTouchAlbum(int x, int y);
+        bool  OnTouchMusic(int phase, int x, int y);   // the seek bar and the cover; true when it was one of them
+        void  OnTouchAlbumFull(int x, int y);
         static std::string FormatTime(double seconds);   // m:ss / h:mm:ss
         // Cover of the current track (audio::Music::CoverArt), decoded once per
         // track change. The index is cached even when there is no art, so a
@@ -1766,6 +1923,41 @@ namespace sl::menu::ui {
         // touch: a touch on a widget grabs it for dragging
         bool m_drag_active   = false;
         int  m_drag_widget   = -1;
+        // What the last frame drew that a tap can press: the hints, each as its
+        // button, and the rows of an open pop-up. Recorded as they are drawn, so
+        // a layout that places them elsewhere needs nothing here.
+        struct TapBox { int x0, y0, x1, y1, id; };
+        std::vector<TapBox> m_hint_hits, m_popup_rows;
+        void HintButton(const char *icon, int x, int w, int y);
+        void PopupBegin();                       // a pop-up covers the screen's own hints and rows
+        void PopupRow(int i, int x, int y, int w, int h);
+        static int RowsThatFit(int n, int chrome, int row_h);   // of n rows, beside chrome pixels of box
+        static int FirstRow(int cursor, int vis, int n);        // the first of them, the cursor's among them
+        Btn  HintAt(int x, int y) const;
+        int  PopupRowAt(int x, int y) const;     // or -1
+        bool PopupOpen() const;
+        Action PopupTouch(int phase, int x, int y, u64 &out_app_id);
+
+        // The rows of a settings list, whatever screen and layout draws it.
+        bool ListState(int &at, int &n, float &scroll) const;
+        int  ListRowAt(int x, int y) const;      // or -1
+        int  ListPitch() const;
+        void ListMove(int target);
+        bool RowNeedsRight() const;              // A does nothing on it, Right changes it
+        int  FlowSetRows() const;
+        Action ListTouch(int phase, int x, int y, u64 &out_app_id);
+        // A drag as direction presses, one for every px (or py) pixels.
+        bool DragKeys(int phase, int x, int y, int px, int py, u64 &out_app_id);
+        // A touch belongs to what it went down on: when another screen or pop-up
+        // has come up since, the rest of it is nobody's.
+        int  TouchContext() const;
+        int  m_touch_ctx     = 0;
+        Btn  m_touch_hint = Btn::None;           // the hint it is on, pressed when it lifts there
+        bool m_touch_swallow = false;            // it did its work on the way down
+        bool m_touch_moved   = false;            // a drag, not a tap
+        bool m_touch_side    = false;            // ...sideways
+        int  m_touch_row     = -1;               // row (or slider) it went down on
+        int  m_touch_from    = 0;                // list position it went down at
         bool m_touching      = false;
         int  m_touch_lx = 0, m_touch_ly = 0;   // last touch position
         int  m_touch_widget  = -1;             // widget under the touch, or -1
@@ -1794,6 +1986,7 @@ namespace sl::menu::ui {
         int m_font_preview = -1; // index currently loaded into the gfx alt slot
 
         u64 m_pending_launch = 0;
+        std::string m_vita_game;    // what LaunchTitle was last asked for; see VitaGame
         u64 m_uninstall_app  = 0;   // the game ConfirmUninstall asks about
         void UninstallGame();
         int m_dialog_cursor  = 0; // 0 = Yes, 1 = No
@@ -1842,6 +2035,7 @@ namespace sl::menu::ui {
         void   MText(int face, int pt, int x, int y, SDL_Color c, const char *s);
         int    MWidth(int face, int pt, const char *s);
         std::string MFit(int face, int pt, const std::string &s, int maxw);
+        std::vector<std::string> MWrap(int face, int pt, const std::string &s, int width, int max = 0);
         void   MetroPalette();
         // The rest of the menu in Metro's clothes: every sub-screen draws its
         // header, list and prompts through these when Metro is the layout.
@@ -1895,6 +2089,129 @@ namespace sl::menu::ui {
         bool   m_mii_hex_read = false;
         u8     m_mii_cid[16] = {};                    // the Mii's create id, to find it in miiimg
         u64    m_mii_retry = 0;                       // tick before which a failed render is not fetched again
+        // Entropy (Menu_Entropy.cpp): the desktop's look on the HOME Menu's
+        // arrangement, in the colours of one of its themes or of slaunch's.
+        struct Hud {
+            SDL_Color box{}, text{}, pale{}, dim{}, faint{}, well{}, focus{}, focusText{}, hot{}, hotText{}, bad{};
+            SDL_Color sky[8]{};                       // the wallpaper's and the game pictures', dark to light
+        } m_hud;
+        struct EntTheme { std::string key, name, dir; std::vector<std::string> files, pictures; };
+        struct EntTear  { u64 key = 0, since = 0, seen = 0; };
+        std::string m_ent_theme = "entropy", m_ent_sky;   // settings; no sky: the theme's own, or the first
+        bool   m_ent_filter = true, m_ent_dither = true;   // game icons in the theme's colours, and in coarse pixels
+        std::vector<EntTheme> m_ent_themes;           // what the card has; the last follows slaunch's theme
+        std::vector<std::string> m_ent_skies;
+        std::string m_ent_skies_for, m_hud_key, m_ent_bg_key;
+        SDL_Texture *m_ent_bg = nullptr, *m_ent_logo = nullptr;
+        std::map<std::string, SDL_Texture *> m_ent_icons;
+        // The small icons of one size stand together in one texture, so a row
+        // of them is one draw on the console instead of one each.
+        struct EntSheet { int times = 0; SDL_Texture *tex = nullptr; std::vector<std::pair<std::string, bool>> names; };   // bool: there is one
+        std::vector<EntSheet> m_ent_sheets;
+        // Letters held back while the main screen draws, and then drawn
+        // together, for the same reason. Nothing there covers a letter.
+        struct EntLate { int x, y; SDL_Color c; std::string s; int pt; };
+        std::vector<EntLate> m_ent_late;
+        bool m_ent_hold = false;
+        std::map<std::string, EntTear> m_ent_torn;
+        // The rows of a home screen as the HOME Menu has it (Line, Entropy), as
+        // places in m_items: the games, the system's own, and Line's account.
+        std::vector<int> m_home_row[3];
+        int    m_home_last[3] = { 0, 0, 0 };          // where the cursor was in each
+        int    m_home_want = 0;                        // the first plate in sight, and the way there
+        float  m_home_scroll = 0.0f;
+        bool   m_home_placed = false;                  // opened on the first game, or moved by hand
+        void   HomeFollow(int &row, int &at);
+        int    HomeShown() const;                     // whole tiles on the screen
+        int    HomePitch() const;
+        bool   m_ent_online = false;
+        u64    m_ent_net_tick = 0;
+        void   NetPoll();                             // both of these, every few seconds
+
+        // Line (Menu_Line.cpp): the HOME Menu's arrangement. Its style, under Theming.
+        enum LnColors { LC_Theme, LC_White, LC_Black, LC_Count };
+        int    m_ln_colors = LC_Theme;
+        int    m_ln_size = 1;                         // icons: small, medium, large
+        int    m_ln_buttons = 0;                      // round, square, no plate
+        bool   m_ln_round = true, m_ln_names = false; // icons with round corners; a name under each
+        int    m_ln_focus = -1, m_ln_status_x = 0;    // what the frame is round, and where the clock begins
+        u64    m_ln_focus_tick = 0;
+        bool   LineUi() const;
+        void   LineTheme(Theme &t);
+        void   LineStep(int row, int dir);            // a style row of Theming's
+        int    LnTileSize() const;
+        int    LnTileY() const;
+        SDL_Color LnFocus() const, LnPlate() const, LnFace() const;
+        void   LnRing(const SDL_FRect &r, float radius, Uint8 a = 255);
+        void   LnTile(const MenuItem &it, int x, int y, int size, bool shade = true);
+        void   LnCap(const char *icon, int x, int cy, SDL_Color ink);
+        void   LnButton(const MenuItem &it, int x, int y, int size);
+        void   LnBtnPlace(int &x0, int &pitch) const;
+        void   DrawLineHeader(const char *title);
+        int    LineItemAt(int x, int y) const;
+        bool   EntropyUi() const;                     // the look applies to this screen
+        const std::vector<EntTheme> &EntThemes();
+        int    EntThemeAt();
+        static std::string EntLower(const std::string &s);
+        std::string EntThemeName();
+        void   EntThemeStep(int dir);
+        const std::vector<std::string> &EntSkyList();
+        int    EntSkyAt(const std::vector<std::string> &v) const;
+        std::string EntSkyName();
+        void   EntSkyStep(int dir);
+        void   EntHudSync();                          // m_hud, from the theme
+        void   EntropyTheme(Theme &t) const;
+        void   EntArtSync();
+        void   EntFreeArt();
+        enum class EntPic { Icon, Sky, Sprite };      // white to tint; levels; levels on nothing
+        SDL_Texture *EntPixels(const char *path, int times, EntPic kind);
+        SDL_Surface *EntSurface(const char *path, int times, EntPic kind) const;
+        void   EntIcon(const char *name, int x, int y, int px, SDL_Color c);
+        void   EntRelease();
+        int    EntWidth(const std::string &s, int pt = 20);
+        void   EntText(int x, int y, SDL_Color c, const std::string &s, int pt = 20);
+        std::string EntFit(const std::string &s, int w, int pt = 20);
+        void   EntDashes(int x, int y, int w, int seed, float keep = 0.36f);
+        void   EntScrap(int x, int y, int w, int h, int seed, bool floating = false);
+        void   EntFrame(int x, int y, int w, int h, int px, SDL_Color c);
+        int    EntTitle(int x, int y, const std::string &s, bool plain, int max_w, int pt = 20);
+        int    EntMeter(int x, int y, float v, int cells);
+        void   EntLine(const SDL_Rect &r, const std::string &name, const std::string &value, bool lit,
+                       const char *icon, SDL_Texture *art = nullptr, bool marked = false);
+        void   EntKey(int x, int y, int w, int h, const std::string &label, bool lit, bool on);
+        void   EntCaret(int x, int y, int pt);
+        void   EntPanel(int x, int y, int w, int h, const std::string &title);
+        void   EntPlateName(int x, int y, const std::string &name);
+        int    EntArtSize(int size) const;            // of a picture `size` large, before it is drawn
+        SDL_Rect EntWindow() const;
+        void   EntChoice(int x, int y, int w, int h, const std::string &name, const std::string &value,
+                         bool lit, bool danger = false, int pt = 20);
+        void   EntTorn(const char *id, u64 key, const SDL_Rect &r, const std::function<void(int)> &draw);
+        void   HomeRows();
+        bool   HomeAt(int &row, int &at) const;
+        int    HomeMaxScroll() const;
+        void   HomeSyncCursor();
+        void   EntSysPlace(int &x0, int &pitch) const;
+        int    EntItemAt(int x, int y) const;
+        int    EntListRowAt(int y, float scroll, int rows) const;
+        bool   HomeNav(Btn b);
+        bool   HomeMove(Btn b);
+        void   DrawMainEntropy();
+        void   DrawEntropyBackdrop();
+        void   DrawEntropyHeader(const char *title);
+        void   EntropyHintSegs(std::initializer_list<HintSeg> segs);
+        void   DrawEntropyBack();
+        void   DrawEntropyFilter(const std::string &what, const std::string &back);
+        void   DrawEntropyFetch(const std::string &line, float frac);
+        void   DrawCarouselEntropy(const std::vector<std::string> &labels, const std::vector<std::string> &values,
+                                   int cursor, float &scroll_pos);
+        void   DrawEntropyOptions();
+        void   DrawEntropyDialog();
+        void   DrawEntropyToast();
+        void   DrawEntropyProgress(const std::string &title, const std::string &line, const std::string &sub,
+                                   float frac, bool busy, bool failed);
+        void   DrawEntropyLock();
+        void   FreeThemeBackdrop();                   // the theme's wallpaper and video, when a layout has its own
         // Lock screen. m_lock_mode: 0 unlocking, 1 new passcode, 2 its repeat.
         bool   m_lock_on = false;
         uint64_t m_lock_hash = 0;                     // 0: no passcode
@@ -1957,6 +2274,7 @@ namespace sl::menu::ui {
         std::unordered_map<u64, SDL_Texture *> m_metro_fill;
         // The Guide: a panel of tabs over whatever is behind it, on HOME.
         enum { MG_Games, MG_User, MG_Media, MG_Settings, MG_Count };
+        static constexpr int kGuideTabId = 100;   // its tabs among the recorded rows
         enum { GA_Home, GA_Resume, GA_Close, GA_MyGames, GA_Launch, GA_Kind };
         struct MetroGuideRow { std::string label; int act; int arg; };
         void   MetroGuideRows(int tab, std::vector<MetroGuideRow> &out) const;

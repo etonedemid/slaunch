@@ -1,4 +1,5 @@
 #include <sl/menu/ui/Locale.hpp>
+#include <sl/menu/cfg/UserCfg.hpp>
 #include <switch.h>
 #include <unordered_map>
 #include <string>
@@ -18,9 +19,9 @@ namespace sl::menu::ui {
             snprintf(path, sizeof(path), "sdmc:/slaunch/lang/%s.txt", code);
             FILE *fp = fopen(path, "r");
             if (!fp) return false;
-            char line[512];
-            while (fgets(line, sizeof(line), fp)) {
-                line[strcspn(line, "\r\n")] = '\0';
+            std::string text;
+            while (cfg::ReadLine(fp, text)) {
+                char *line = text.data();
                 if (line[0] == '\0' || line[0] == '#') continue; // blank / comment
                 char *eq = strchr(line, '=');                    // first '=' splits
                 if (!eq) continue;

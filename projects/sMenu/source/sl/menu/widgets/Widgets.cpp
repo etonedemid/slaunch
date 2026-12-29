@@ -119,9 +119,9 @@ namespace sl::menu::widgets {
 
         FILE *fp = fopen(PosPath().c_str(), "r");
         if (!fp) return;
-        char line[192];
-        while (fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
+        std::string text;
+        while (cfg::ReadLine(fp, text)) {
+            char *line = text.data();
             char *eq = strchr(line, '=');
             if (!eq) continue;
             *eq = '\0';
@@ -143,11 +143,10 @@ namespace sl::menu::widgets {
     void Widgets::SavePositions() {
         mkdir("sdmc:/slaunch", 0777);
         mkdir("sdmc:/slaunch/config", 0777);
-        FILE *fp = fopen(PosPath().c_str(), "w");
+        cfg::Writer fp(PosPath());
         if (!fp) return;
         for (size_t i = 0; i < m_widgets.size(); i++)
             fprintf(fp, "%s=%d,%d\n", m_widgets[i]->Name().c_str(), m_box[i].x, m_box[i].y);
-        fclose(fp);
     }
 
     // ---- enable flags ------------------------------------------------------
@@ -199,9 +198,9 @@ namespace sl::menu::widgets {
         m_tiled.assign(m_widgets.size(), 0);
         FILE *fp = fopen(EnPath().c_str(), "r");
         if (!fp) return;
-        char line[128];
-        while (fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
+        std::string text;
+        while (cfg::ReadLine(fp, text)) {
+            char *line = text.data();
             char *eq = strchr(line, '=');
             if (!eq) continue;
             *eq = '\0';
@@ -214,11 +213,10 @@ namespace sl::menu::widgets {
     void Widgets::SaveEnabled() {
         mkdir("sdmc:/slaunch", 0777);
         mkdir("sdmc:/slaunch/config", 0777);
-        FILE *fp = fopen(EnPath().c_str(), "w");
+        cfg::Writer fp(EnPath());
         if (!fp) return;
         for (size_t i = 0; i < m_widgets.size(); i++)
             fprintf(fp, "%s=%d\n", m_widgets[i]->Name().c_str(), m_enabled[i] ? 1 : 0);
-        fclose(fp);
     }
 
 } // namespace sl::menu::widgets

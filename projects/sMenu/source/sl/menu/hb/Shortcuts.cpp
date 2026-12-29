@@ -363,9 +363,9 @@ namespace sl::menu::hb {
         void ScanFile(std::vector<Shortcut> &out) {
             FILE *fp = fopen(cfg::Path("shortcuts.txt").c_str(), "r");
             if (!fp) return;
-            char line[1024];
-            while (fgets(line, sizeof(line), fp)) {
-                line[strcspn(line, "\r\n")] = '\0';
+            std::string text;
+            while (cfg::ReadLine(fp, text)) {
+                char *line = text.data();
                 if (!line[0] || line[0] == '#') continue;
 
                 std::string f[5];

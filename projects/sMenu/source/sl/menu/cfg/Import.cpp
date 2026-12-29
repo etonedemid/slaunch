@@ -1,4 +1,5 @@
 #include <sl/menu/cfg/Import.hpp>
+#include <sl/menu/cfg/Writer.hpp>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -133,21 +134,17 @@ namespace sl::menu::cfg::import {
             std::vector<std::string> out;
             FILE *f = fopen(path.c_str(), "r");
             if (!f) return out;
-            char line[1100];
-            while (fgets(line, sizeof(line), f)) {
-                line[strcspn(line, "\r\n")] = '\0';
-                if (line[0]) out.push_back(line);
-            }
+            std::string line;
+            while (cfg::ReadLine(f, line)) if (!line.empty()) out.push_back(line);
             fclose(f);
             return out;
         }
         bool WriteLines(const std::string &path, const std::vector<std::string> &lines) {
             MkDirs(Dir(path));
-            FILE *f = fopen(path.c_str(), "w");
+            cfg::Writer f(path);
             if (!f) return false;
             for (const auto &l : lines) fprintf(f, "%s\n", l.c_str());
-            fclose(f);
-            return true;
+            return f.Commit();
         }
         std::string ReadText(const std::string &path) {
             std::string s;
@@ -430,7 +427,7 @@ namespace sl::menu::cfg::import {
                 return l.substr(b + 1, c == std::string::npos ? std::string::npos : c - b - 1);
             });
             if (o.sort >= 0)
-                if (FILE *f = fopen((ud + "/sort.txt").c_str(), "w")) { fprintf(f, "%d\n", o.sort); fclose(f); }
+                if (cfg::Writer f(ud + "/sort.txt"); f) fprintf(f, "%d\n", o.sort);
             if (!o.settings.empty()) {
                 std::vector<std::string> lines = Lines(ud + "/settings.txt");
                 for (const auto &s : o.settings) {

@@ -24,6 +24,59 @@ namespace sl::menu::ui {
         m_flow_wrap_tried = true;
         m_flow_wrap = m_gfx->LoadImage("sdmc:/slaunch/covers/coveroverlay.png");
     }
+    // What goes on a box's front: the cover, or a RetroArch game's box art. Art
+    // that is a square picture for a system the shelf does not know is an icon,
+    // not a box, and stays one.
+    SDL_Texture *Menu::FlowArt(const MenuItem &it) {
+        if (it.kind != ItemKind::Homebrew || it.category.empty() || !m_shortcut_art.count(it.hb_icon))
+            return FlowCover(it);
+        if (HbCustomIcon(it)) return nullptr;            // an icon picked by hand wins
+        SDL_Texture *tex = m_hb_icons.Get(it.hb_icon);
+        const float aspect = m_hb_icons.Aspect(it.hb_icon);
+        if (!tex || aspect <= 0.0f) return nullptr;
+        if (SystemCase(it.category).kind == GameCase::Switch && aspect > 0.9f && aspect < 1.1f) return nullptr;
+        if (m_box_aspect.emplace(it.hb_icon, aspect).second) m_system_aspect[it.category] = aspect;
+        return tex;
+    }
+    // Printed only once it is certain that no picture is on its way, or names
+    // would flash up on every box that scrolls in.
+    SDL_Texture *Menu::FlowTitle(const MenuItem &it) {
+        if (it.kind == ItemKind::Homebrew && !m_hb_icons.Known(it.hb_icon)) return nullptr;
+        if (it.kind == ItemKind::Game && !(m_icons.Known(it.app_id) && m_covers.count(it.app_id))) return nullptr;
+        if (const auto fa = m_folder_art.find(it.name);
+            it.kind == ItemKind::Collection && fa != m_folder_art.end() && !fa->second.done) return nullptr;
+        auto f = m_flow_titles.find(it.name);
+        if (f != m_flow_titles.end()) return f->second;
+        SDL_Texture *t = m_gfx->TextBlock(FontSize::Large, Ellipsize(it.name, 800, FontSize::Large).c_str(), 260);
+        return m_flow_titles[it.name] = t;
+    }
+    const GameCase &Menu::SystemCase(const std::string &system) const {
+        auto f = m_system_case.find(system);
+        if (f == m_system_case.end()) f = m_system_case.emplace(system, CaseForSystem(system)).first;
+        return f->second;
+    }
+    // An entry's box, standing on the same floor as the rest. The Switch one is
+    // the size Flow settings give it, and the others are measured against it.
+    Menu::FlowBox Menu::FlowBoxFor(const MenuItem &it) const {
+        FlowBox b;
+        b.half_w = gFlowHalfW; b.half_h = kFlowHalf; b.depth = gFlowDepth; b.y = gFlowY;
+        if (it.kind != ItemKind::Homebrew || it.category.empty()) return b;
+        float aspect = 0.0f;
+        if (const auto a = m_box_aspect.find(it.hb_icon); a != m_box_aspect.end()) aspect = a->second;
+        else if (const auto s = m_system_aspect.find(it.category); s != m_system_aspect.end()) aspect = s->second;
+        b.box = SystemCase(it.category);
+        if (b.box.kind == GameCase::Switch) {
+            if (aspect <= 0.0f) return b;                // unknown, and nothing to go by
+            b.box = { GameCase::Carton, 130, 178, 25, 46, 46, 52 };
+        }
+        b.box = FitCase(b.box, aspect);
+        const GameCase base;
+        b.half_h = kFlowHalf * b.box.h / base.h;
+        b.half_w = kFlowHalf * b.box.w / base.h * gFlowHalfW / kFlowDefaults[0];
+        b.depth  = gFlowDepth * b.box.d / base.d;
+        b.y      = gFlowY - kFlowHalf + b.half_h;
+        return b;
+    }
     // Box front art for an entry, or nullptr for a blank case.
     //
     // This is deliberately *not* the title's square icon. A 1:1 icon stretched
@@ -266,13 +319,21 @@ namespace sl::menu::ui {
         const Uint8 A = (Uint8)(255 * a);
         // In the middle of the top bar, which every main layout leaves free:
         // one line - step, percentage, game - with a thin bar under it.
-        const int W = gfx::Gfx::Width, w = 460, x = (W - w) / 2, y = 14;
+        // An open folder or a search is named there (DrawStatusHint): then under it.
+        const bool named = m_screen == Screen::Main && (!m_search.empty() || !m_coll_open.empty());
+        if (named && m_ui_mode == UiMode::Deck) return;   // its covers start right below: no room for a second line
+        const int W = gfx::Gfx::Width, w = 460, x = (W - w) / 2,
+                  y = named ? 18 + m_gfx->LineHeight(FontSize::Small) : 14;
         std::string line = std::string(T(kText[(int)stage]));
         const u64 now = m_fetch_now.load(), total = m_fetch_total.load();
         if (!done && total > 0) {
             char pct[16];
             snprintf(pct, sizeof(pct), " %d%%", (int)(now * 100 / total));
             line += pct;
+        }
+        if (EntropyUi()) {
+            DrawEntropyFetch(EntLower(line) + "  " + m_fetch_title, done ? 2.0f : total > 0 ? (float)((double)now / total) : -1.0f);
+            return;
         }
         line += "  \xC2\xB7  " + m_fetch_title;
         m_gfx->TextCentered(FontSize::Small, W / 2, y, WithAlpha(t.dim, A),
@@ -869,6 +930,7 @@ namespace sl::menu::ui {
                 if (f->second) m_gfx->FreeImage(f->second);
                 m_covers.erase(f);
             }
+            StaleFaces();   // and folders made of box art
             auto g = m_shots.find(m_cover_id);
             if (g != m_shots.end()) {
                 if (g->second.a) m_gfx->FreeImage(g->second.a);
@@ -1047,7 +1109,9 @@ namespace sl::menu::ui {
             if (last  > n - 1) last  = n - 1;
         }
 
-        int    best = -1;
+        // An endless row counts on below zero, left of the first game: a box's
+        // number says nothing about whether one was hit.
+        int    best = 0;
         float  best_d = 1e9f;
         for (int i = first; i <= last; i++) {
             const float p = (float)i - m_flow_scroll;
@@ -1055,8 +1119,9 @@ namespace sl::menu::ui {
             FlowPlace(p, fx, fz, fang);
             fz += m_flow_dolly;
 
+            const FlowBox box = FlowBoxFor(m_items[m_flow_items[FlowWrap(i, n)]]);
             float c[4][3];
-            FlowCorners(fx, fz, fang, gFlowHalfW, kFlowHalf, c);
+            FlowCorners(fx, fz, fang, box.half_w, box.half_h, c, box.y);
 
             float lo = 1e9f, hi = -1e9f, top = 1e9f, bot = -1e9f;
             for (int k = 0; k < 4; k++) {
@@ -1072,17 +1137,20 @@ namespace sl::menu::ui {
             const float d = std::abs(p);
             if (d < best_d) { best_d = d; best = i; }
         }
-        return (best < 0) ? -1 : m_flow_items[FlowWrap(best, n)];
+        return best_d == 1e9f ? -1 : m_flow_items[FlowWrap(best, n)];
     }
 
     // ---- Flow layout tuning -------------------------------------------------
     // The shelf is drawn live behind this screen, so every change is visible as
     // it is made - which is the only sane way to tune numbers like these.
     void Menu::LoadFlowConfig() {
+        gFlowArtSides = true;
         FILE *fp = fopen(GetUserConfigPath("flow.txt").c_str(), "r");
         if (!fp) return;
         char line[64];
         while (fgets(line, sizeof(line), fp)) {
+            int on = 0;
+            if (sscanf(line, "flow_sides=%d", &on) == 1) { gFlowArtSides = on != 0; continue; }
             for (int i = 0; i < kFlowParamN; i++) {
                 char pat[32];
                 snprintf(pat, sizeof(pat), "%s=%%f", kFlowKeys[i]);
@@ -1098,36 +1166,41 @@ namespace sl::menu::ui {
     }
     void Menu::SaveFlowConfig() {
         EnsureUserConfigDir();
-        FILE *fp = fopen(GetUserConfigPath("flow.txt").c_str(), "w");
+        cfg::Writer fp(GetUserConfigPath("flow.txt"));
         if (!fp) return;
         for (int i = 0; i < kFlowParamN; i++)
             fprintf(fp, "%s=%.4f\n", kFlowKeys[i], *kFlowParams[i].value);
-        fclose(fp);
+        fprintf(fp, "flow_sides=%d\n", gFlowArtSides ? 1 : 0);
     }
     void Menu::DrawFlowSettings() {
         // Draw the shelf first, then the panel over it: the whole point is
         // seeing what the number does.
         DrawMainFlow();
+        PopupBegin();   // its hints are not this screen's
 
         const Theme &t = m_theme.Current();
         const int W = gfx::Gfx::Width, H = gfx::Gfx::Height;
         const int panel_w = 520, panel_x = W - panel_w - 40;
-        const int row_h = 40, top = 96;
-        const int rows = kFlowParamN + 3;   // Layout + params + Reset + Back
+        const int row_h = 39, top = 96;   // fourteen rows, clear of the hints
+        const int rows = FlowSetRows();
 
-        m_gfx->FillRect(panel_x - 16, top - 24, panel_w + 32,
-                        rows * row_h + 56, SDL_Color{ 0, 0, 0, 190 });
+        // Shaded in from the right, so the cases beside it stay in the light.
+        const SDL_Color dark{ 0, 0, 0, 205 };
+        GradH(panel_x - 150, 0, 120, H, WithAlpha(dark, 0), dark);
+        m_gfx->FillRect(panel_x - 30, 0, W - panel_x + 30, H, dark);
 
         for (int i = 0; i < rows; i++) {
             const bool sel = (i == m_flowset_cursor);
             const int  y   = top + i * row_h;
-            const SDL_Color c = sel ? t.accent : t.fg;
+            PopupRow(i, panel_x - 30, y - 4, panel_w + 60, row_h);
+            const SDL_Color c = sel ? t.title : t.fg;
+            if (sel) LkBeam(panel_x + panel_w / 2, y - 3, panel_w + 60, row_h - 1, t.accent, 255);
 
             const int   pi    = i - 1;   // index into the parameter table
             const char *label = (i == 0) ? T("Layout")
                               : (pi < kFlowParamN) ? T(kFlowParams[pi].label)
-                              : (pi == kFlowParamN ? T("Reset to defaults") : T("Back"));
-            if (sel) m_gfx->Text(FontSize::Normal, panel_x - 22, y, t.accent, ">");
+                              : (pi == kFlowParamN) ? T("Cover art on box sides")
+                              : (pi == kFlowParamN + 1 ? T("Reset to defaults") : T("Back"));
             m_gfx->Text(FontSize::Normal, panel_x, y, c, label);
 
             char val[32];
@@ -1142,6 +1215,8 @@ namespace sl::menu::ui {
                     snprintf(val, sizeof(val), "%.0f deg", *pr.value * 57.2958f);
                 else
                     snprintf(val, sizeof(val), "%.3f", *pr.value);
+            } else if (pi == kFlowParamN) {
+                snprintf(val, sizeof(val), "%s", gFlowArtSides ? T("On") : T("Off"));
             }
             if (val[0]) {
                 const int vw = m_gfx->TextWidth(FontSize::Normal, val);
@@ -1149,11 +1224,11 @@ namespace sl::menu::ui {
             }
         }
         DrawStatusHint({ {{"left","right"}, "Adjust"}, {{"a"}, "Select"}, {{"b"}, "Back"} });
-        (void)H;
     }
+    int Menu::FlowSetRows() const { return kFlowParamN + 4; }   // the layout, its numbers, the sides, Reset, Back
     Menu::Action Menu::OnButtonFlowSettings(Btn b) {
-        const int rows = kFlowParamN + 3;
-        if (b == Btn::B) { SaveFlowConfig(); m_screen = Screen::Main; return Action::None; }
+        const int rows = FlowSetRows();
+        if (b == Btn::B) { SaveFlowConfig(); BackToTheming(TH_FlowSet); return Action::None; }
         if (b == Btn::Down) m_flowset_cursor = (m_flowset_cursor + 1) % rows;
         if (b == Btn::Up)   m_flowset_cursor = (m_flowset_cursor + rows - 1) % rows;
 
@@ -1180,16 +1255,19 @@ namespace sl::menu::ui {
             // never what you meant while you are tuning by eye.
             *pr.value = (v < pr.lo) ? pr.lo : (v > pr.hi ? pr.hi : v);
         }
+        if (pi == kFlowParamN && (b == Btn::Left || b == Btn::Right || b == Btn::A))
+            gFlowArtSides = !gFlowArtSides;
         if (b == Btn::A) {
             if (m_flowset_cursor == 0) {
                 applyLayout(+1);
-            } else if (pi == kFlowParamN) {
+            } else if (pi == kFlowParamN + 1) {
                 for (int i = 0; i < kFlowParamN; i++)
                     *kFlowParams[i].value = kFlowDefaults[i];
+                gFlowArtSides = true;
                 SetStatus("Reset");
-            } else if (pi == kFlowParamN + 1) {
+            } else if (pi == kFlowParamN + 2) {
                 SaveFlowConfig();
-                m_screen = Screen::Main;
+                BackToTheming(TH_FlowSet);
             }
         }
         return Action::None;
@@ -1207,15 +1285,18 @@ namespace sl::menu::ui {
         // Covers are drawn large here, so the grid's 192px downscale would be
         // visibly soft on the centre item.
         m_icons.SetScale(0);
+        m_hb_icons.SetScale(gfx::IconCache::BoxScale);   // RetroArch's box art, on the boxes
         DrawTopBar(nullptr);
 
         if (m_flow_items.empty()) { DrawMainEmpty(); return; }
+        if (m_flow_titles.size() > 32) {
+            for (auto &kv : m_flow_titles) m_gfx->FreeImage(kv.second);
+            m_flow_titles.clear();
+        }
 
         const int n = (int)m_flow_items.size();
+        LaunchMark({ 0, 0, gfx::Gfx::Width, gfx::Gfx::Height });
 
-        // m_cursor indexes m_items; the row indexes m_flow_items. Find where the
-        // shared cursor sits in the filtered row, so switching in from another
-        // layout keeps your place on the same game.
         // m_cursor indexes m_items; the row indexes m_flow_items. Find where the
         // shared cursor sits in the filtered row, so switching in from another
         // layout keeps your place on the same game.
@@ -1306,7 +1387,7 @@ namespace sl::menu::ui {
             // decoding a new one is not, so that waits until the row has come to
             // rest. Building the cache mid-scroll is what made scrolling stall.
             for (int row : order)
-                FlowCover(m_items[m_flow_items[FlowWrap(row, n)]]);
+                FlowArt(m_items[m_flow_items[FlowWrap(row, n)]]);
             // Back panels are far more expensive - a hero is 1920x620 - and are
             // only wanted once you have stopped somewhere. Loading them as the
             // selection swept past during a scroll was two full decodes every
@@ -1357,14 +1438,15 @@ namespace sl::menu::ui {
 
             // The selected box carries the extra spin, so only it turns around.
             const bool is_sel = (FlowWrap(row, n) == sel);
-            if (is_sel) angle += m_flow_spin;
+            if (is_sel) angle += m_flow_spin + LaunchPart(0.22f, 0.95f) * 6.2831853f;   // once round as it launches
 
             // The game currently running turns slowly on its own, so you can
             // pick it out of the row at a glance without reading anything. It
             // is added on top of any other rotation, so the running game still
             // responds to the stick if it happens to be the selected one.
             if (it.app_id != 0 && it.app_id == m_suspended)
-                angle += flow_now * kFlowRunSpin;
+                angle += m_return != Return::Off ? 0.0f   // from the front, once it is back in its row
+                       : (flow_now - (float)m_return_prev / (float)armGetSystemTickFreq()) * kFlowRunSpin;
 
 
             // Launch bounce: the chosen case dips and then springs toward you.
@@ -1376,7 +1458,10 @@ namespace sl::menu::ui {
             // rather than from the globals. Scaling only the front panel grew
             // the picture while the case it is printed on stayed put, so the
             // box came apart as it sprang.
-            float half_w = gFlowHalfW, half_h = kFlowHalf, depth = gFlowDepth;
+            const FlowBox box = FlowBoxFor(it);
+            const bool  sold = box.box.kind != GameCase::Switch;   // another system's box
+            const float box_y = box.y;
+            float half_w = box.half_w, half_h = box.half_h, depth = box.depth;
             if (is_sel) {
                 const float lt = LaunchAnimT();
                 if (lt >= 0.0f) {
@@ -1389,13 +1474,18 @@ namespace sl::menu::ui {
 
             // The box front, 2:3 rather than square.
             float corners[4][3];
-            FlowCorners(x, z, angle, half_w, half_h, corners);
+            FlowCorners(x, z, angle, half_w, half_h, corners, box_y);
 
-            SDL_Texture *cover = FlowCover(it);
+            SDL_Texture *cover = FlowArt(it);
+            // The printed wrap is a Switch box's.
+            SDL_Texture *wrap = sold ? nullptr : m_flow_wrap;
             // No cover yet: fall back to the title's own icon, centred on the
             // case rather than stretched across it - a 1:1 icon pulled onto a 2:3
             // front is what made this look like rotated tiles before.
             SDL_Texture *icon = cover ? nullptr : ItemArt(it);
+
+            const auto fa = it.kind == ItemKind::Collection ? m_folder_art.find(it.name) : m_folder_art.end();
+            const bool tall_face = fa != m_folder_art.end() && fa->second.tex == icon && fa->second.covers >= 0;
 
             const float prox = std::max(0.0f, 1.0f - std::abs(p));
             const Uint8 lit  = (Uint8)(150 + 105 * prox);
@@ -1413,19 +1503,34 @@ namespace sl::menu::ui {
             // front panel and 67% clear across the back, so a face drawn as the
             // wrap alone is mostly a hole - which is what made the box see-
             // through even once the faces were all being drawn.
-            const SDL_Color side_col { side_lit, side_lit, side_lit, 255 };
+            // Another system's box is the colour its plastic or cardboard was.
+            auto shell = [&](float light) {
+                // Black plastic still has to show against a black theme.
+                auto c = [&](unsigned char v) { return (Uint8)std::min(255.0f, (v + 22) * light); };
+                return SDL_Color{ c(box.box.r), c(box.box.g), c(box.box.b), 255 };
+            };
+            const SDL_Color side_col = sold ? shell(0.55f + 0.35f * prox)
+                                            : SDL_Color{ side_lit, side_lit, side_lit, 255 };
             const Uint8 backg = (Uint8)(side_lit * 0.9f);
-            const SDL_Color back_col { backg, backg, backg, 255 };
+            const SDL_Color back_col = sold ? shell(0.50f + 0.32f * prox) : SDL_Color{ backg, backg, backg, 255 };
+            // Its front: where the art lies, inside a rim of plastic, and on a CD
+            // case beside the hinge. Millimetres, as the box is given.
+            const float mm    = 2.0f * half_h / box.box.h;
+            const float hinge = box.box.kind == GameCase::Jewel ? 13.0f * half_w / (0.5f * box.box.w) : 0.0f;
+            const float rim   = box.box.kind == GameCase::Carton ? 0.0f : 2.0f * mm;
+            auto front_panel = [&](float lx0, float lx1, float inset_y, float out[4][3]) {
+                FlowPanel(x, z, angle, lx0, lx1, -half_h + inset_y, half_h - inset_y, 0.0f, out, box_y);
+            };
 
             auto side_face = [&](float lx, float out[4][3]) {
-                FlowFace(x, z, angle, lx, 0.0f, lx, 2.0f * depth, half_h, out);
+                FlowFace(x, z, angle, lx, 0.0f, lx, 2.0f * depth, half_h, out, box_y);
             };
 
             float back[4][3];
             FlowFace(x, z, angle,
                      half_w, 2.0f * depth,
                     -half_w, 2.0f * depth,
-                     half_h, back);
+                     half_h, back, box_y);
 
             auto mid_z = [](const float f[4][3]) {
                 return 0.25f * (f[0][2] + f[1][2] + f[2][2] + f[3][2]);
@@ -1463,7 +1568,7 @@ namespace sl::menu::ui {
             // sitting on. Taking the plane from the scaled half-height keeps the
             // two exactly edge to edge at every size, and is identical to the
             // constant for every box that is not bouncing.
-            const float floor_y = gFlowY - half_h;
+            const float floor_y = box_y - half_h;
             auto mirror = [&](const float src[4][3], float out[4][3]) {
                 for (int k = 0; k < 4; k++) {
                     const int j = (k == 0) ? 3 : (k == 1) ? 2 : (k == 2) ? 1 : 0;
@@ -1484,7 +1589,10 @@ namespace sl::menu::ui {
                 // corner. A strip of the cover is mirrored at the front edge, so
                 // the art has no seam there, and is shaded darker toward the
                 // back, so the box reads as solid and the stretch does not show.
-                if (cover && !(spine && (gw || m_flow_wrap))) {
+                // Plastic cases of other systems keep their own colour there; a
+                // carton was printed all round.
+                if (gFlowArtSides && cover && (!sold || box.box.kind == GameCase::Carton) &&
+                    !(spine && (gw || wrap))) {
                     const float e = spine ? 0.0f : 1.0f;              // the cover edge on this side
                     const float w = spine ? kFlowEdgeStrip : -kFlowEdgeStrip;
                     constexpr int kBands = 6;
@@ -1511,9 +1619,9 @@ namespace sl::menu::ui {
                 if (spine && gw) {
                     const float uv_spine[4] = { kScanSpine0, 0.0f, kScanSpine1, 1.0f };
                     m_gfx->DrawQuad3D(gw, face, tint, a0, a1, flip, 4, uv_spine);
-                } else if (spine && m_flow_wrap) {
+                } else if (spine && wrap) {
                     const float uv_spine[4] = { kWrapSpine0, 0.0f, kWrapSpine1, 1.0f };
-                    m_gfx->DrawQuad3D(m_flow_wrap, face, tint, a0, a1,
+                    m_gfx->DrawQuad3D(wrap, face, tint, a0, a1,
                                       flip, 4, uv_spine);
                 }
             };
@@ -1565,28 +1673,40 @@ namespace sl::menu::ui {
                     float panel[4][3];
                     if (sh.a) {
                         FlowPanel(x, z, angle, half_w, -half_w,
-                                  top - h, top, 2.0f * depth, panel);
+                                  top - h, top, 2.0f * depth, panel, box_y);
                         m_gfx->DrawQuad3D(sh.a, panel, tint, 255, 255, false, 8);
                     }
                     if (sh.b) {
                         const float t2 = top - h - gap;
                         FlowPanel(x, z, angle, half_w, -half_w,
-                                  t2 - h, t2, 2.0f * depth, panel);
+                                  t2 - h, t2, 2.0f * depth, panel, box_y);
                         m_gfx->DrawQuad3D(sh.b, panel, tint, 255, 255, false, 8);
                     }
                 }
 
-                if (m_flow_wrap) {
+                if (wrap) {
                     const float uv_back[4] = { 0.0f, 0.0f, kWrapSpine0, 1.0f };
-                    m_gfx->DrawQuad3D(m_flow_wrap, bf, tint, a0, a1,
+                    m_gfx->DrawQuad3D(wrap, bf, tint, a0, a1,
                                       flip, 12, uv_back);
                 }
             };
             auto draw_front = [&](const float cf[4][3] = nullptr,
                                   Uint8 a0 = 255, Uint8 a1 = 255, bool flip = false) {
                 if (!cf) cf = corners;
-                m_gfx->DrawQuad3D(nullptr, cf, blank, a0, a1, flip);
+                m_gfx->DrawQuad3D(nullptr, cf, sold ? shell(0.62f + 0.38f * prox) : blank, a0, a1, flip);
                 if (showing_back) return;   // its printing faces away from us
+                if (sold) {
+                    // Straight on the case, with nothing printed over it.
+                    auto panel = [&](SDL_Texture *tex, float lx0, float lx1, float inset_y, SDL_Color c) {
+                        float f[4][3];
+                        front_panel(lx0, lx1, inset_y, f);
+                        if (flip) { float m[4][3]; mirror(f, m); memcpy(f, m, sizeof(m)); }
+                        m_gfx->DrawQuad3D(tex, f, c, a0, a1, flip);
+                    };
+                    if (hinge > 0.0f)           // the light catching the hinge's edge
+                        panel(nullptr, -half_w + hinge * 0.80f, -half_w + hinge * 0.88f, 0.0f, shell(1.9f + 0.6f * prox));
+                    if (cover) { panel(cover, -half_w + hinge, half_w - rim, rim, tint); return; }
+                }
                 if (cover) {
                     m_gfx->DrawQuad3D(cover, cf, tint, a0, a1, flip);
                 } else if (gw) {
@@ -1594,18 +1714,36 @@ namespace sl::menu::ui {
                     m_gfx->DrawQuad3D(gw, cf, tint, a0, a1, flip, 12, uv_front);
                     return;                 // printed already
                 } else if (icon) {
-                    // Square icon inset on the face, leaving case above and below.
+                    // Square icon inset on the face, leaving case above and below;
+                    // a folder made of box art has the box's shape instead.
                     float inset[4][3];
-                    FlowCorners(x, z, angle, half_w * 0.82f, half_w * 0.82f, inset);
+                    const float half_i = 0.82f * std::min(half_w, half_h);
+                    FlowCorners(x, z, angle, half_i, tall_face ? half_i * half_h / half_w : half_i, inset, box_y);
                     if (flip) { float m[4][3]; mirror(inset, m); memcpy(inset, m, sizeof(m)); }
                     m_gfx->DrawQuad3D(icon, inset, tint, a0, a1, flip);
+                } else if (SDL_Texture *title = FlowTitle(it)) {
+                    // As wide as the front allows, but no larger than the other
+                    // boxes' (a short name would shout), nor taller than half of it.
+                    float tw = 0, th = 0;
+                    SDL_GetTextureSize(title, &tw, &th);
+                    const float k = std::min({ 0.82f * (half_w - hinge * 0.5f) * 2.0f / tw,
+                                               0.0042f * kFlowHalf / m_gfx->TextScale(), half_h / th });
+                    const float cx = hinge * 0.5f, w2 = tw * k * 0.5f, h2 = th * k * 0.5f;
+                    float f[4][3];
+                    FlowPanel(x, z, angle, cx - w2, cx + w2, -h2, h2, 0.0f, f, box_y);
+                    if (flip) { float m[4][3]; mirror(f, m); memcpy(f, m, sizeof(m)); }
+                    // Dark print on the light cases.
+                    const int lum = sold ? (box.box.r * 3 + box.box.g * 6 + box.box.b) / 10 : 0;
+                    const SDL_Color ink = lum > 130 ? SDL_Color{ 30, 30, 34, 255 }
+                                                    : SDL_Color{ tint.r, tint.g, tint.b, 255 };
+                    m_gfx->DrawQuad3D(title, f, ink, a0, a1, flip);
                 }
                 // The printed wrap over the art is what makes this a boxed game
                 // rather than a picture on a slab - unless the art is a scan of
                 // the real thing, which has its own.
-                if (m_flow_wrap && !scan_front) {
+                if (wrap && !scan_front) {
                     const float uv_front[4] = { kWrapFront0, 0.0f, kWrapFront1, 1.0f };
-                    m_gfx->DrawQuad3D(m_flow_wrap, cf, tint, a0, a1,
+                    m_gfx->DrawQuad3D(wrap, cf, tint, a0, a1,
                                       flip, 12, uv_front);
                 }
             };
@@ -1719,6 +1857,7 @@ namespace sl::menu::ui {
             keep_ids.reserve((size_t)(hi - lo + 1) * 2);
             for (int i = lo; i <= hi; i++)
                 if (const MenuItem *it2 = row_item(i)) keep_ids.insert(it2->app_id);
+            KeepFaceCovers(keep_ids);
 
             int budget = m_cover_budget;
             for (int i = lo; i <= hi && budget > 0; i++) {
@@ -1790,10 +1929,11 @@ namespace sl::menu::ui {
             // Position counters are optional; blanking the string here keeps
             // the layout arithmetic below untouched.
             if (!m_show_counter) pos[0] = '\0';
-            TextOnline(FontSize::Small, W / 2, ty + m_gfx->LineHeight(FontSize::Large) + 4, t.dim, pos, cur, 0);
+            TextAligned(FontSize::Small, W / 2, ty + m_gfx->LineHeight(FontSize::Large) + 4, t.dim, pos, 0);
         }
 
         DrawFetchStatus();
-        DrawStatusHint({ {{"a"}, "Launch"}, {{"y"}, "Search"}, {{"x"}, "Options"}, {{"minus"}, "Menu"}, {{"rstick"}, "Look/Turn"} });
+        if (m_screen == Screen::Main)   // Flow settings draws its own over this
+            DrawStatusHint({ {{"a"}, "Launch"}, {{"y"}, "Search"}, {{"x"}, "Options"}, {{"minus"}, "Menu"}, {{"rstick"}, "Look/Turn"} });
     }
 } // namespace sl::menu::ui

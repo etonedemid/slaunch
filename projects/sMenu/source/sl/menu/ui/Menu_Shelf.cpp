@@ -58,6 +58,7 @@ namespace sl::menu::ui {
             }
         };
 
+        const float go = LaunchPart(0.0f, 0.75f);
         const int centre = (int)lroundf(m_scroll_pos);
         int first = std::max(0, centre - 2), last = std::min(total - 1, centre + 7);
         // Far to near: the row recedes to the right, so the last is farthest.
@@ -66,8 +67,13 @@ namespace sl::menu::ui {
             const float d = (float)idx - m_scroll_pos;
             float x, y, z, a;
             place(d, x, y, z, a);
-            if (a <= 0.01f) continue;
             const bool sel = (idx == m_cursor);
+            if (go > 0.0f) {   // launching: it comes forward, the row stays behind and goes out
+                if (sel) { x += (0.0f - x) * go; y += (0.0f - y) * go; z += (2.2f - z) * go; }
+                else       a *= 1.0f - go;
+            }
+            if (sel) LaunchMark({ 0, 0, gfx::Gfx::Width, gfx::Gfx::Height });
+            if (a <= 0.01f) continue;
 
             const bool game = it.kind == ItemKind::Game;
             SDL_Texture *cov  = (tall && game) ? FlowCover(it) : nullptr;
@@ -129,17 +135,18 @@ namespace sl::menu::ui {
         if (tall) {
             const int keep_lo = std::max(0, first - 4);
             const int keep_hi = std::min(total - 1, last + 4);
+            std::unordered_set<u64> keep_ids;
+            for (int i = keep_lo; i <= keep_hi; i++) keep_ids.insert(m_items[i].app_id);
+            KeepFaceCovers(keep_ids);
             for (auto it2 = m_covers.begin(); it2 != m_covers.end(); ) {
-                bool keep = false;
-                for (int i = keep_lo; i <= keep_hi && !keep; i++)
-                    keep = (m_items[i].app_id == it2->first);
-                if (keep) { ++it2; continue; }
+                if (keep_ids.count(it2->first)) { ++it2; continue; }
                 if (it2->second) m_gfx->FreeImage(it2->second);
                 it2 = m_covers.erase(it2);
             }
         }
 
         // Title and details under the selected game, where the 360 put them.
+        const Uint8 under = (Uint8)(255 * (1.0f - LaunchPart(0.0f, 0.25f)));   // the case comes up over these
         const MenuItem &sel = m_items[m_cursor];
         float sx, sy;
         {
@@ -148,7 +155,7 @@ namespace sl::menu::ui {
         }
         const int tx = std::max(40, (int)sx);
         const int ty = (int)sy + (int)(hh * 2 * 900.0f / 3.6f * 0.30f) + 14;
-        m_gfx->Text(FontSize::Large, tx, ty, t.title,
+        m_gfx->Text(FontSize::Large, tx, ty, WithAlpha(t.title, under),
                     Ellipsize(sel.name, gfx::Gfx::Width - tx - 60, FontSize::Large).c_str());
         const int lh = m_gfx->LineHeight(FontSize::Large);
         std::string sub = sel.is_gamecard ? T("Game card")
@@ -160,7 +167,7 @@ namespace sl::menu::ui {
                 sub += (sub.empty() ? "" : "   ") + play::FormatPlaytime(pi->seconds) + "   " +
                        play::FormatLastPlayed(pi->last_played);
         }
-        TextOnline(FontSize::Small, tx, ty + lh + 2, t.dim, sub, sel);
+        TextAligned(FontSize::Small, tx, ty + lh + 2, WithAlpha(t.dim, under), sub);
 
         // Position, top right, as the 360 counted its library.
         if (m_show_counter) {
@@ -210,6 +217,10 @@ namespace sl::menu::ui {
             const MenuItem &it = m_items[idx];
 
             SDL_Texture *art = ItemArt(it);
+            if (idx == m_cursor) {
+                LaunchMark({ x, y, sz, sz }, art);
+                if (Launching()) continue;   // on its way up (DrawLaunch)
+            }
             if (art) {
                 m_gfx->DrawImage(art, x, y, sz, sz, A);
             } else {
@@ -259,7 +270,7 @@ namespace sl::menu::ui {
                 sub += (sub.empty() ? "" : "   ") + play::FormatPlaytime(pi->seconds) + "   " +
                        play::FormatLastPlayed(pi->last_played);
         }
-        TextOnline(FontSize::Small, tx, ty + m_gfx->LineHeight(FontSize::Large) + 2, t.dim, sub, sel);
+        TextAligned(FontSize::Small, tx, ty + m_gfx->LineHeight(FontSize::Large) + 2, t.dim, sub);
 
         if (m_show_counter) {
             char cnt[32];

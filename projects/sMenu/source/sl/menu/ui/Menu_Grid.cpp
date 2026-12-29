@@ -223,10 +223,10 @@ namespace sl::menu::ui {
         m_tilecfg.clear();
         FILE *fp = fopen(GetUserConfigPath(kTileCfgFile).c_str(), "r");
         if (!fp) return;
-        char line[192];
-        while (fgets(line, sizeof(line), fp)) {
-            line[strcspn(line, "\r\n")] = '\0';
-            char *eq = strchr(line, '=');
+        std::string text;
+        while (cfg::ReadLine(fp, text)) {
+            char *line = text.data();
+            char *eq = strrchr(line, '=');   // the last: a path may have one too
             if (!eq || eq == line) continue;
             *eq = '\0';
             int w = 0, h = 0, nm = 0; char col[16] = "-";
@@ -246,7 +246,7 @@ namespace sl::menu::ui {
     }
     void Menu::SaveTileCfg() {
         EnsureUserConfigDir();
-        FILE *fp = fopen(GetUserConfigPath(kTileCfgFile).c_str(), "w");
+        cfg::Writer fp(GetUserConfigPath(kTileCfgFile));
         if (!fp) return;
         for (const auto &kv : m_tilecfg) {
             char col[8] = "-";
@@ -256,7 +256,6 @@ namespace sl::menu::ui {
             fprintf(fp, "%s=%dx%d,%s,%d\n", kv.first.c_str(),
                     kv.second.w, kv.second.h, col, kv.second.name);
         }
-        fclose(fp);
     }
     bool Menu::TileNameShown(const std::string &key) const {
         const auto c = m_tilecfg.find(key);
@@ -477,15 +476,14 @@ namespace sl::menu::ui {
 
         // The widget saves and restores the target around its own cache, so
         // nesting one inside ours is safe.
-        SDL_Texture *prev = SDL_GetRenderTarget(ren);
-        SDL_SetRenderTarget(ren, m_tile_wscratch);
+        SDL_Texture *prev = m_gfx->PushTarget(m_tile_wscratch);
         SDL_SetRenderDrawColor(ren, 0, 0, 0, 0);
         SDL_RenderClear(ren);
         int reqH = (r.w > 0) ? (int)lroundf((float)kTileWidgetW * (float)r.h / (float)r.w)
                              : 0;
         reqH = std::min(reqH, (int)gfx::Gfx::Height);
         const int natH = w->Render(m_gfx, m_theme.Current(), 0, 0, kTileWidgetW, reqH);
-        SDL_SetRenderTarget(ren, prev);
+        m_gfx->PopTarget(prev);
 
         m_gfx->FxClose();   // SDL is used directly below
         SDL_SetRenderClipRect(ren, clipped ? &saved : nullptr);
@@ -721,6 +719,10 @@ namespace sl::menu::ui {
             else if (over_bot > 0) a = (Uint8)std::max(0, 255 - over_bot * 5);
             if (a == 0) continue;
 
+            if (src.item == m_cursor) {
+                LaunchMark({ r.x, r.y, r.w, r.h });
+                if (Launching()) continue;   // it is on its way up: the wall keeps its hole
+            }
             visible.push_back({ r, src.item, a });
         }
         // Bases first, all in one GPU pass; then everything drawn on them.
@@ -737,10 +739,6 @@ namespace sl::menu::ui {
         const MenuItem &sel = m_items[m_cursor];
         const std::string nm = Ellipsize(sel.name, 900, FontSize::Large);
         m_gfx->Text(FontSize::Large, TileLeft(), TileTop() - 58, t.title, nm.c_str());
-        // Who is online in it, after the name and level with its foot.
-        TextOnline(FontSize::Small, TileLeft() + m_gfx->TextWidth(FontSize::Large, nm.c_str()) + 24,
-                   TileTop() - 58 + m_gfx->LineHeight(FontSize::Large) - m_gfx->LineHeight(FontSize::Small) - 4,
-                   t.dim, "", sel);
 
         if (sel.kind == ItemKind::MusicPlayer)
             DrawStatusHint({ {{"a"}, "Open"}, {{"y"}, "Play/pause"}, {{"x"}, "Options"} });

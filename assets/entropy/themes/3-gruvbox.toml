@@ -1,0 +1,6 @@
+name = "Gruvbox"
+accent = "#7daea3"
+background = "#282828"
+foreground = "#d4be98"
+red = "#ea6962"
+sky = "#121110 #1e1c1a #32302f #5a4030 #9a5a2c #d8863f #e6b55c #f2e2bc"

@@ -82,6 +82,9 @@ assets: hbloader
 	@# ...and NXE's (scripts/gen-nxe-art.py).
 	@mkdir -p SdOut/slaunch/ui/nxe
 	@cp -f assets/UI/nxe/*.png SdOut/slaunch/ui/nxe/
+	@# The Entropy layout's letters, icons, wallpapers and themes (scripts/gen-entropy-art.py).
+	@mkdir -p SdOut/slaunch/entropy
+	@cp -rf assets/entropy/* SdOut/slaunch/entropy/
 	@# Black/white icons for the system menu entries (List + Grid modes).
 	@mkdir -p SdOut/slaunch/icons
 	@cp -f assets/theming.png assets/controllers.png assets/album.png assets/user.png \

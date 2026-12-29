@@ -76,7 +76,7 @@ namespace sl::menu::audio {
     private:
         void ScanTracks();
         void LoadState();
-        void PlayCurrent(double start_seconds = 0.0);
+        void PlayCurrent(double start_seconds = 0.0, int dir = 1);   // dir: where to look past a broken file
         void ApplyVolume();
 
         // Loading + seeking an MP3 to resume position can take ~2s, so the initial

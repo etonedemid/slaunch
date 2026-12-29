@@ -17,6 +17,7 @@
 
 #include <sl/menu/gfx/Gfx.hpp>
 #include <sl/menu/ui/Menu.hpp>
+#include <sl/smi/Protocol.hpp>
 
 #include <cstdio>
 #include <cstring>
@@ -25,6 +26,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+
+// switch_stub.cpp: the clock, stopped and moved by hand.
+void SimClockStop();
+void SimClockStep(unsigned ms);
+void SimClockRun();
 
 using sl::menu::ui::Menu;
 using sl::menu::ui::Btn;
@@ -147,6 +153,7 @@ int main(int argc, char **argv) {
     int  battery    = 78;
     u64  suspended  = 0;
     bool shot_mode  = false;
+    bool want_shot  = false;
     int  settle     = -1;          // -1 = derive it, see below
     const char *nav = nullptr;
     const char *font = nullptr;
@@ -351,12 +358,16 @@ int main(int argc, char **argv) {
         int held_v = 0, held_h = 0;
         u64 next_v = 0, next_h = 0, start_v = 0, start_h = 0;
 
-        auto run = [&](Menu::Action a, u64 id) {
+        // By reference: the id is filled in by the call that gives the action, and a
+        // PC compiler may read a plain argument before it makes that call.
+        auto run = [&](Menu::Action a, const u64 &id) {
             if (a == Menu::Action::None) return;
             // Nothing here can launch anything; see the file header.
             printf("[sim] action: %s%s", ActionName(a), id ? " id=" : "");
             if (id) printf("%016llX", (unsigned long long)id);
+            if (a == Menu::Action::LaunchApp && !ui.VitaGame().empty()) printf(" vita=%s", ui.VitaGame().c_str());
             printf("\n");
+            if (a == Menu::Action::LaunchApp) sl::menu::hb::vista::Prepare(id, ui.VitaGame());
         };
 
         // Frame timing. The mean says almost nothing about how a menu feels;
@@ -364,6 +375,8 @@ int main(int argc, char **argv) {
         u64 ft_prev = armGetSystemTick();
         u64 ft_max = 0, ft_total = 0, ft_count = 0, ft_over100 = 0;
 
+        const char *video = SDL_GetCurrentVideoDriver();
+        const bool no_vsync = video && !strcmp(video, "offscreen");
         bool running = true;
         // Scripted navigation, paced in wall-clock time so it behaves the same
         // whatever frame rate the host runs at. One press every kNavEveryMs so
@@ -379,6 +392,9 @@ int main(int argc, char **argv) {
         bool was_touching = false;
         int  last_tx = 0, last_ty = 0;
         u64  trig_until = 0;             // --nav 't' holds both triggers until then
+        int  film = 0;                   // --nav '~': pictures left to take on the stopped clock
+        int  home_wait = 0;              // --nav 'g': frames until the screen is the menu's (OnHomeOpen)
+        float nav_stick = 0.0f;          // --nav '<' and '>' lean the right stick
 
         while (running) {
             SDL_Event ev;
@@ -487,15 +503,43 @@ int main(int argc, char **argv) {
             step(dir_v, held_v, next_v, start_v, Btn::Up,   Btn::Down);
             step(dir_h, held_h, next_h, start_h, Btn::Left, Btn::Right);
 
-            if (nav && nav[nav_i] &&
+            if (nav && nav[nav_i] && film == 0 &&
                 elapsed_ms() >= kNavStartMs + (u64)nav_i * kNavEveryMs) {
                 Btn b = Btn::None;
-                switch (nav[nav_i]) {
+                if (nav[nav_i] == '@') {          // @x,y tap, @x,y:x2,y2 drag
+                    int x0 = 0, y0 = 0, x1, y1, used = 0;
+                    if (sscanf(nav + nav_i, "@%d,%d%n", &x0, &y0, &used) == 2) {
+                        const char *p = nav + nav_i + used;
+                        x1 = x0; y1 = y0;
+                        int more = 0;
+                        if (*p == ':' && sscanf(p, ":%d,%d%n", &x1, &y1, &more) == 2) p += more;
+                        u64 id = 0;
+                        run(ui.OnTouch(0, x0, y0, id), id);
+                        for (int k = 1; k <= 8 && (x1 != x0 || y1 != y0); k++)
+                            run(ui.OnTouch(1, x0 + (x1 - x0) * k / 8, y0 + (y1 - y0) * k / 8, id), id);
+                        run(ui.OnTouch(2, x1, y1, id), id);
+                        const int eaten = (int)(p - (nav + nav_i));
+                        nav += eaten - 1;         // counted as one step
+                    }
+                }
+                if (nav[nav_i] == '{') {          // {screen}: opens it; counted as one step
+                    if (const char *e = strchr(nav + nav_i, '}')) {
+                        ui.SimOpen(std::string(nav + nav_i + 1, e));
+                        nav += e - (nav + nav_i);
+                    }
+                }
+                if (nav[nav_i] == '<' || nav[nav_i] == '>') {
+                    nav_stick = std::clamp(nav_stick + (nav[nav_i] == '>' ? 0.25f : -0.25f), -1.0f, 1.0f);
+                    ui.SetRightStick(nav_stick, 0.0f);
+                }
+                if (nav[nav_i] == '*') want_shot = true;
+                else switch (nav[nav_i]) {
                     case 'l': b = Btn::Left;  break;
                     case 'r': b = Btn::Right; break;
                     case 'u': b = Btn::Up;    break;
                     case 'd': b = Btn::Down;  break;
                     case 'a': b = Btn::A;     break;
+                    case '~': b = Btn::A; film = 17; SimClockStop(); break;   // A, then a picture every 50 ms
                     case 'b': b = Btn::B;     break;
                     case 'x': b = Btn::X;     break;
                     case 'y': b = Btn::Y;     break;
@@ -508,9 +552,19 @@ int main(int argc, char **argv) {
                     // HOME over the running game (--suspended): what the console's
                     // onOpen does once the loader has captured the game's frame.
                     case 'g':
-                        if (suspended) { ui.SetSuspendedApp(suspended); ui.OnHomeFromGame(); }
+                    case '^':   // the same, or the game quitting, then a picture every 50 ms
+                        if (suspended) {
+                            ui.SetSuspendedApp(suspended);
+                            ui.HomePressed(IMG_Load(sl::smi::HomeFramePath));
+                            home_wait = 8;   // the loader's frames before onOpen
+                        }
+                        if (nav[nav_i] == '^') { film = 19 + home_wait; SimClockStop(); }
                         break;
-                    case 'q': ui.ClearSuspendedApp(); suspended = 0; break;   // the game quit
+                    case 'q': case '%':   // the game quit
+                        ui.ClearSuspendedApp(); suspended = 0;
+                        ui.OnGameEnded();
+                        if (nav[nav_i] == '%') { film = 19; SimClockStop(); }
+                        break;
                     default:  break;
                 }
                 nav_i++;
@@ -534,6 +588,9 @@ int main(int argc, char **argv) {
             }
 
             ui.Render();
+            // SDL_VIDEO_DRIVER=offscreen has no vsync. Left to run free it queues so
+            // many frames that freeing one texture waits seconds for the graphics card.
+            if (no_vsync) SDL_Delay(8);
             // A frame has reached the screen, so the renderer came up fine.
             if (!aa_confirmed) { aa_confirmed = true; remove(kAaMarker); }
             // Actions the menu deferred in order to animate first; see
@@ -543,9 +600,16 @@ int main(int argc, char **argv) {
                 run(ui.TakePendingAction(pending_id), pending_id);
             }
             ui.InitDeferred();
+            if (home_wait > 0 && --home_wait == 0) ui.OnHomeOpen();
 
             // Scripted capture: let the animations settle first, or the
             // screenshot catches the menu mid-slide.
+            if (film > 0) {
+                Screenshot(gfx.Renderer(), gfx.Supersample());
+                SimClockStep(50);
+                if (--film == 0) SimClockRun();
+            }
+            if (want_shot) { want_shot = false; Screenshot(gfx.Renderer(), gfx.Supersample()); }
             if (shot_mode && elapsed_ms() >= (u64)settle) {
                 Screenshot(gfx.Renderer(), gfx.Supersample());
                 running = false;

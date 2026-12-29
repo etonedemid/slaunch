@@ -228,6 +228,7 @@ namespace sl::menu::ui {
             if (!m_gfx->Card(nullptr, x, y, w, h, cs, 255))
                 m_gfx->FillRect((int)x, (int)y, (int)w, (int)h, fill);
         };
+        if (EntropyUi()) { DrawEntropyProgress(title, line, sub, frac, busy, m_ota == OtaStep::Failed); hints(); return; }
         const char *c_title = title.c_str(), *c_line = line.c_str(), *c_sub = sub.c_str();
         const SDL_Color on_accent = (t.accent.r * 3 + t.accent.g * 6 + t.accent.b) / 10 > 165
                                   ? SDL_Color{ 24, 24, 26, 255 } : kWhite;

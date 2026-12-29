@@ -218,9 +218,10 @@ namespace sl::menu::net {
         long http = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http);
         curl_easy_cleanup(curl);
-        fclose(fp);
+        const bool wrote = !ferror(fp);
+        const bool shut  = fclose(fp) == 0;      // a full card often shows only here
 
-        bool ok = rc == CURLE_OK && http >= 200 && http < 300 && ImageLooksWhole(part.c_str());
+        bool ok = wrote && shut && rc == CURLE_OK && http >= 200 && http < 300 && ImageLooksWhole(part.c_str());
         if (ok) {
             remove(path);                          // FAT rename will not overwrite
             ok = rename(part.c_str(), path) == 0;

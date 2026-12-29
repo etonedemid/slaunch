@@ -47,9 +47,6 @@ namespace sl::menu::ui {
         constexpr int kMtHintY = 652;
         // A settings list: its first row, row pitch and rows to a page.
         constexpr int kMtListY = 118, kMtListRH = 50, kMtListRows = 10;
-        inline float MtListTop(float scroll, int n) {
-            return std::clamp(scroll - kMtListRows / 2 + 1, 0.0f, (float)std::max(0, n - kMtListRows));
-        }
         constexpr Uint8 kMtPeek = 105;   // neighbouring panels, faded
 
         // "my games"
@@ -66,6 +63,9 @@ namespace sl::menu::ui {
     }
 
     // type
+    const char *Menu::LayoutFace() {
+        return (XboxOld() && !m_xb_font.empty()) ? m_xb_font.c_str() : kMtFace[MF_Semi];
+    }
     void Menu::MText(int face, int pt, int x, int y, SDL_Color c, const char *s) {
         // Blades and NXE take the skin's font, when it has one.
         const char *path = (XboxOld() && !m_xb_font.empty()) ? m_xb_font.c_str() : kMtFace[face];
@@ -80,6 +80,9 @@ namespace sl::menu::ui {
         const FontSize fs = pt <= 18 ? FontSize::Small : pt <= 24 ? FontSize::Normal
                           : pt <= 36 ? FontSize::Large : FontSize::Title;
         return m_gfx->TextWidth(fs, s);
+    }
+    std::vector<std::string> Menu::MWrap(int face, int pt, const std::string &s, int width, int max) {
+        return wrap::Lines(s, [&](const std::string &l) { return MWidth(face, pt, l.c_str()) <= width; }, max);
     }
     std::string Menu::MFit(int face, int pt, const std::string &s, int maxw) {
         if (MWidth(face, pt, s.c_str()) <= maxw) return s;
@@ -311,7 +314,7 @@ void main() {
 )";
     // Without the GPU: one texture a pixel wide, stretched.
     void Menu::MetroDrawBackdrop() {
-        if (m_gfx->FxBegin(m_gfx->FxProgram(kMetroBgVs, kMetroBgFs))) {
+        if (!m_gfx->Clipped() && m_gfx->FxBegin(m_gfx->FxProgram(kMetroBgVs, kMetroBgFs))) {
             m_gfx->FxStrip(2);
             m_gfx->FxEnd();
             return;
@@ -400,15 +403,7 @@ void main() {
             // social hub stood your avatar on one.
             m_gfx->FillRect(x, y, w, h, Fade(SDL_Color{ 232, 233, 235, 255 }, a));
             const int s = std::min(w - 40, h - 90);
-            if (MiiHave()) {
-                // The Mii standing on the plate, as the hub stood your avatar:
-                // the render is a square, the body its lower part, feet at the foot.
-                const int ms = (int)((h - 64) / 0.60f), foot = y + h - 44;
-                for (int k = 0; k < 4; k++)   // a soft shadow, narrower and darker toward its middle
-                    m_gfx->FillRect(x + w / 2 - ms * (9 - 2 * k) / 100, foot - 4 + k, ms * (18 - 4 * k) / 100, 8 - 2 * k,
-                                    Fade(SDL_Color{ 0, 0, 0, 14 }, a));
-                MiiDraw(x + (w - ms) / 2, foot - ms * 975 / 1000, ms, a);
-            } else if (SDL_Texture *av = MetroAvatar()) m_gfx->DrawImage(av, x + (w - s) / 2, y + 26, s, s, a);
+            if (SDL_Texture *av = MetroAvatar()) m_gfx->DrawImage(av, x + (w - s) / 2, y + 26, s, s, a);
             else {
                 m_gfx->FillRect(x + (w - s) / 2, y + 26, s, s, Fade(SDL_Color{ 200, 202, 205, 255 }, a));
                 if (SDL_Texture *ic = SystemIcon(ItemKind::UserPage))
@@ -525,18 +520,7 @@ void main() {
 
         const int pt = t.h > kMtRH + 10 && t.w > 300 ? 21 : 19;
         const bool running = it && it->kind == ItemKind::Game && m_suspended && it->app_id == m_suspended;
-        // Who is online in a game, at the right of its caption as a live tile
-        // counted things, clear of the running badge.
-        int cw = 0;
-        if (const int on = it ? OnlineCount(*it) : -1; on >= 0) {
-            char n[12];
-            snprintf(n, sizeof(n), "%d", on);
-            const int nw = MWidth(MF_Semi, pt, n), nx = x + w - 10 - (running ? 26 : 0) - nw;
-            MText(MF_Semi, pt, nx, y + h - (pt + 11), Fade(kMtWhite, a), n);
-            OnlineDot(nx - 15, y + h - (pt + 11) + pt * 6 / 10 - 5, 10, on, a);
-            cw = nw + 25 + (running ? 26 : 0);
-        }
-        const std::string cap = MFit(MF_Semi, pt, t.caption, w - 20 - cw);
+        const std::string cap = MFit(MF_Semi, pt, t.caption, w - 20);
         MText(MF_Semi, pt, x + 10, y + h - (pt + 11),
               Fade(dark_caption ? kMtInk : it ? kMtWhite : m_mt_on, a), cap.c_str());
 
@@ -590,7 +574,10 @@ void main() {
             const int lw = MWidth(MF_Bold, 15, letter);
             MText(MF_Bold, 15, x + r - lw / 2, y + 3, kMtWhite, letter);
             MText(MF_Semi, 19, x + 2 * r + 7, y, m_mt_fg, T(h.second));
-            x += 2 * r + 7 + MWidth(MF_Semi, 19, T(h.second)) + 22;
+            const int w = 2 * r + 7 + MWidth(MF_Semi, 19, T(h.second));
+            const char name[2] = { (char)(h.first + 32), 0 };
+            HintButton(name, x, w, y);
+            x += w + 22;
         }
         // A fresh status line goes on the same row, out of the way.
         DrawStatusToast();
@@ -600,7 +587,7 @@ void main() {
     // friends and messages, and the account picture beside them.
     void Menu::MetroDrawUser() {
         const int ax = 1128, ay = 30, as = 56;
-        if (SDL_Texture *av = MetroAvatar()) m_gfx->DrawImage(av, ax, ay, as, as, 255);   // the account's own picture; the Mii stands on the gamer tile
+        if (SDL_Texture *av = MetroAvatar()) m_gfx->DrawImage(av, ax, ay, as, as, 255);
         else {
             m_gfx->FillRect(ax, ay, as, as, m_mt_accent);
             if (SDL_Texture *ic = SystemIcon(ItemKind::UserPage))
@@ -738,6 +725,8 @@ void main() {
         if (std::abs(target - m_metro_cam) < 0.5f) m_metro_cam = target;
 
         const float zoom = m_metro_hdr ? 0.0f : Ease(MsSince(m_metro_focus_tick) / 140.0f);
+        const bool launching = LaunchAnimT() > 0.0f && !tiles.empty() && !m_metro_hdr && tiles[cur].item >= 0 &&
+                               m_items[tiles[cur].item].app_id == m_launch_id;
         int px = 0;
         std::vector<MetroTile> pt;
         const MetroTile *focus_t = nullptr;
@@ -752,7 +741,13 @@ void main() {
                 const Uint8 a = (p == m_metro_panel) ? 255 : kMtPeek;
                 for (int i = 0; i < (int)pt.size(); i++) {
                     if (p == m_metro_panel && i == cur && !m_metro_hdr) continue;   // drawn last
-                    MetroDrawTile(pt[i], sx, kMtGY, 1.0f, a, false);
+                    if (launching && p != m_metro_panel) {   // the next panels' edges only fade
+                        const Uint8 left = (Uint8)(a * (1.0f - LaunchPart(0.0f, 0.3f)));
+                        if (left) MetroDrawTile(pt[i], sx, kMtGY, 1.0f, left, false);
+                        continue;
+                    }
+                    const int off = launching ? (int)(1400 * LaunchPart(0.04f * i, 0.55f + 0.04f * i)) : 0;
+                    MetroDrawTile(pt[i], sx - off, kMtGY, 1.0f, a, false);
                 }
                 if (p == m_metro_panel) focus_x = sx;
             }
@@ -761,10 +756,9 @@ void main() {
         if (!tiles.empty() && !m_metro_hdr) {
             focus_t = &tiles[cur];
             float grow = 1.0f + 0.05f * zoom * std::min(1.0f, 260.0f / focus_t->w);
-            // Launching it: the tile comes on toward you while the screen fades.
-            const float lt = LaunchAnimT();
-            if (lt > 0.0f && focus_t->item >= 0 && m_items[focus_t->item].app_id == m_launch_id)
-                grow += 0.25f * Ease(lt);
+            // Launching it: the others leave one after another, and it comes on toward you.
+            LaunchMark({ 0, 0, gfx::Gfx::Width, gfx::Gfx::Height });
+            if (launching) grow += 0.35f * Ease(LaunchAnimT());
             MetroDrawTile(*focus_t, focus_x, kMtGY, grow, 255, true);
         }
 
@@ -790,7 +784,7 @@ void main() {
             for (char &c : s) c = (char)tolower((unsigned char)c);
             MText(MF_Light, 32, kMtTabsX, 22, m_mt_fg, s.c_str());
         }
-        MetroDrawUser();
+        if (!SplitView()) MetroDrawUser();   // the theme is there
     }
 
     // A settings list as the dashboard's settings pages drew one: rows down
@@ -803,8 +797,9 @@ void main() {
         scroll_pos += (cursor - scroll_pos) * 0.30f;
         if (std::abs(cursor - scroll_pos) < 0.01f) scroll_pos = (float)cursor;
 
-        constexpr int X = kMtGX, W = 818, Y0 = kMtListY, RH = kMtListRH, Rows = kMtListRows;
-        const float top = MtListTop(scroll_pos, n);
+        constexpr int X = kMtGX, Y0 = kMtListY, RH = kMtListRH;
+        const int W = SplitView() ? 610 : 818, Rows = PageRows(kMtListRows);
+        const float top = PageTop(scroll_pos, n, Rows);
         for (int i = std::max(0, (int)top - 1); i < n && i <= (int)top + Rows; i++) {
             const int y = Y0 + (int)lroundf((i - top) * RH);
             if (y < Y0 - RH / 2 || y > Y0 + (Rows - 1) * RH + RH / 2) continue;
@@ -813,8 +808,11 @@ void main() {
             const SDL_Color c = sel ? m_mt_on : m_mt_fg;
             const std::string &v = i < (int)values.size() ? values[i] : std::string();
             const int vw = v.empty() ? 0 : MWidth(MF_Semi, 21, v.c_str());
-            const std::string l = MFit(MF_Semi, 25, labels[i], W - 40 - (vw ? vw + 24 : 0));
-            MText(MF_Semi, 25, X + 16, y + 7, c, l.c_str());
+            const RowMark mk = MarkAt(i);
+            const int sw = mk.swatch ? 72 : 0;
+            if (sw) LkSwatch(X + W - 16 - vw - 16 - 54, y + (RH - 4) / 2, mk.col, c, 255);
+            const std::string l = MFit(MF_Semi, 25, labels[i], W - 40 - sw - (vw ? vw + 24 : 0));
+            MText(MF_Semi, 25, X + 16, y + 7, mk.danger && !sel ? SDL_Color{ 235, 90, 90, 255 } : Fade(c, mk.off ? 120 : 255), l.c_str());
             if (vw) MText(MF_Semi, 21, X + W - 16 - vw, y + 11, Fade(c, sel ? 230 : 170), v.c_str());
         }
         // Where you are in a list longer than the page.
@@ -852,6 +850,7 @@ void main() {
                 const char *label = T(seg.label);
                 x -= MWidth(MF_Semi, 19, label) + 6 + (int)seg.icons.size() * (2 * r + 3) - 3;
                 MText(MF_Semi, 19, x, y, m_mt_fg, label);
+                HintButton(seg.icons.size() ? *(seg.icons.end() - 1) : "", x, MWidth(MF_Semi, 19, label), y);
                 x += MWidth(MF_Semi, 19, label) + 6;
             }
             for (const char *icon : seg.icons) {
@@ -900,17 +899,20 @@ void main() {
                               kMtWhite, mark);
                     }
                 }
+                HintButton(icon, x, 2 * r, y);
                 x += 2 * r + 3;
             }
             if (flip) continue;
             const char *label = T(seg.label);
             MText(MF_Semi, 19, x + 4, y, m_mt_fg, label);
+            HintButton(seg.icons.size() ? *(seg.icons.end() - 1) : "", x, 4 + MWidth(MF_Semi, 19, label), y);
             x += 4 + MWidth(MF_Semi, 19, label) + 22;
         }
     }
 
     int Menu::MetroListRowAt(int y, float scroll, int rows) const {
-        return (int)floorf(MtListTop(scroll, rows) + (float)(y - kMtListY) / (float)kMtListRH);
+        if (y < kMtListY || y >= kMtListY + std::min(rows, PageRows(kMtListRows)) * kMtListRH) return -1;
+        return (int)floorf(PageTop(scroll, rows, PageRows(kMtListRows)) + (float)(y - kMtListY) / (float)kMtListRH);
     }
 
     // Metro in the 360's own colours, on a screen that takes them (setup and
@@ -936,15 +938,17 @@ void main() {
         MetroPalette();
         const int n = (int)m_options.size();
         constexpr int RH = 48;
-        const int bh = 76 + n * RH + 22;
+        const int vis = RowsThatFit(n, 98, RH), first = FirstRow(m_options_cursor, vis, n);
+        const int bh = 76 + vis * RH + 22;
         const int by = std::max(20, (gfx::Gfx::Height - bh) / 2);
         m_gfx->FillRect(0, 0, gfx::Gfx::Width, gfx::Gfx::Height, SDL_Color{ 0, 0, 0, 120 });
         m_gfx->FillRect(0, by, gfx::Gfx::Width, bh, SDL_Color{ 34, 35, 38, 245 });
         const std::string title = MFit(MF_Light, 32, OptionsTitle(), 820);
         MText(MF_Light, 32, kMtGX, by + 18, kMtWhite, title.c_str());
-        for (int i = 0; i < n; i++) {
-            const int y = by + 76 + i * RH;
+        for (int i = first; i < first + vis; i++) {
+            const int y = by + 76 + (i - first) * RH;
             const bool sel = (i == m_options_cursor);
+            PopupRow(i, kMtGX, y, 460, RH);
             if (sel) m_gfx->FillRect(kMtGX, y, 460, RH - 4, m_mt_accent);
             MText(MF_Semi, 23, kMtGX + 16, y + 8, sel ? m_mt_on : kMtWhite,
                   MFit(MF_Semi, 23, m_options[i].label, 428).c_str());
@@ -953,21 +957,7 @@ void main() {
 
     void Menu::DrawMetroDialog() {
         MetroPalette();
-        // The note, wrapped to the band.
-        std::vector<std::string> lines;
-        {
-            std::string line, word;
-            auto flush = [&]() {
-                if (word.empty()) return;
-                const std::string t = line.empty() ? word : line + " " + word;
-                if (!line.empty() && MWidth(MF_Semi, 20, t.c_str()) > 800) { lines.push_back(line); line = word; }
-                else line = t;
-                word.clear();
-            };
-            for (char c : m_dialog_note) { if (c == ' ') flush(); else word += c; }
-            flush();
-            if (!line.empty()) lines.push_back(line);
-        }
+        const std::vector<std::string> lines = MWrap(MF_Semi, 20, m_dialog_note, 800);
         const int nopts = DialogIsNotice() ? 1 : 2;
         constexpr int RH = 48;
         const int bh = 80 + (int)lines.size() * 28 + 16 + nopts * RH + 22;
@@ -983,6 +973,7 @@ void main() {
         if (nopts == 1) opts[0] = T("OK");
         for (int i = 0; i < nopts; i++, y += RH) {
             const bool sel = (i == m_dialog_cursor);
+            PopupRow(i, kMtGX, y, 360, RH);
             if (sel) m_gfx->FillRect(kMtGX, y, 360, RH - 4, m_mt_accent);
             MText(MF_Semi, 23, kMtGX + 16, y + 8, sel ? m_mt_on : kMtWhite, opts[i]);
         }
@@ -1019,7 +1010,12 @@ void main() {
     // a tap on a neighbouring hub's peeking edge goes there.
     void Menu::MetroTap(int x, int y, u64 &out_app_id, Action &out) {
         out = Action::None;
-        if (m_metro_guide) return;   // the Guide is buttons only
+        if (m_metro_guide) {   // a tab turns to it, a row is chosen
+            const int id = PopupRowAt(x, y);
+            if (id >= kGuideTabId)      { if (m_metro_gtab != id - kGuideTabId) { m_metro_gtab = id - kGuideTabId; m_metro_grow = 0; m_sfx.Play(audio::Sfx::Move); } }
+            else if (id >= 0)           { m_metro_grow = id; MetroGuideNav(Btn::A, out, out_app_id); }
+            return;
+        }
         // The pivot header: a hub's name takes you straight there.
         if (y >= kMtTabsY - 12 && y < kMtTabsY + 64) {
             const char *labels[MP_Count] = { T("search"), T("home"), T("social"), T("games"),
@@ -1238,10 +1234,12 @@ void main() {
     // The menu stays loaded while a game runs, so DrawMainMetro's first frame
     // is long past: each HOME from the game opens the Guide here, over the
     // picture the loader has just taken of it, which replaces the last one.
-    void Menu::OnHomeFromGame() {
+    void Menu::OnHomeFromGame(SDL_Surface *frame) {
+        if (m_ui_mode != UiMode::Metro) { StartReturn(frame); return; }
+        SDL_DestroySurface(frame);
         if (m_metro_frame) { m_gfx->FreeImage(m_metro_frame); m_metro_frame = nullptr; }
         m_metro_frame_tried = false;
-        if (m_ui_mode != UiMode::Metro || !m_suspended) return;
+        if (!m_suspended) return;
         if (m_dialog != Dialog::None || m_options_open || Locked()) return;
         // From my games too: the Guide is part of the dashboard, and B from it
         // goes back to the game either way.
@@ -1256,10 +1254,11 @@ void main() {
         m_metro_gtab       = MG_User;
         m_metro_grow       = 0;
         m_metro_guide_tick = armGetSystemTick();
-        m_sfx.Play(audio::Sfx::PageRight);
+        if (!m_return_hold) m_sfx.Play(audio::Sfx::PageRight);   // else OnHomeOpen does
     }
 
     void Menu::DrawMetroGuide() {
+        PopupBegin();
         const float e = Ease(MsSince(m_metro_guide_tick) / 170.0f);
         // Lighter over the game's own picture than over the dashboard.
         const float dim = (m_metro_guide_game && m_metro_frame) ? 120.0f : 185.0f;
@@ -1293,6 +1292,7 @@ void main() {
             if (i <= m_metro_gtab) sx = PX + i * SP;
             else                   sx = rx + (i - m_metro_gtab - 1) * SP;
             const bool open = (i == m_metro_gtab);
+            PopupRow(kGuideTabId + i, sx, PY, SP, PH);
             m_gfx->FillRect(sx, PY, SP, PH, Fade(open ? SDL_Color{ 206, 208, 211, 255 }
                                                        : SDL_Color{ 96, 101, 106, 255 }, a));
             m_gfx->FillRect(sx + SP - 1, PY, 1, PH, Fade(SDL_Color{ 70, 74, 78, 255 }, a));
@@ -1315,6 +1315,7 @@ void main() {
         for (int i = 0; i < (int)rows.size() && (i + 1) * RH <= PH; i++) {
             const int y = PY + i * RH;
             const bool sel = (i == m_metro_grow);
+            PopupRow(i, lx, y, rx - lx, RH);
             if (sel) m_gfx->FillRect(lx, y, rx - lx, RH, Fade(hl, a));
             else     m_gfx->FillRect(lx + 12, y + RH - 1, rx - lx - 24, 1,
                                      Fade(SDL_Color{ 212, 214, 216, 255 }, a));
@@ -1541,13 +1542,6 @@ void main() {
                 sub = play::FormatPlaytime(pi->seconds);
             else sub = T("Never played");
             MText(MF_Semi, 18, ix, ay + ah + 36, SDL_Color{ 90, 90, 94, 255 }, sub.c_str());
-            if (const int on = OnlineCount(it); on >= 0) {
-                char n[32];
-                snprintf(n, sizeof(n), "%d %s", on, T("online"));
-                const int ox = ix + MWidth(MF_Semi, 18, sub.c_str()) + MWidth(MF_Semi, 18, "   ");
-                OnlineDot(ox, ay + ah + 36 + 8, 9, on, 255);
-                MText(MF_Semi, 18, ox + 15, ay + ah + 36, SDL_Color{ 90, 90, 94, 255 }, n);
-            }
 
             // A little pad in the corner, as each card had.
             const int gx = x + w - 38, gy = y + h - 28;
@@ -1616,6 +1610,7 @@ void main() {
                 RebuildItems();
             }
             m_screen = Screen::Main;
+            if (XmbModel()) XmbApplyCursor();   // NXE's bar is on the library, not on its game
             return Action::None;
         }
         if (b == Btn::Y) { OpenSearch(); return Action::None; }

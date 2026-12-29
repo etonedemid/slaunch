@@ -118,6 +118,7 @@ namespace sl::menu::ui {
     // theme.cfg stores the selection as an index with the custom themes after
     // the built-ins, so Load moves it along when this grows (see "builtins").
     constexpr int BuiltinThemeCount = 12;
+    constexpr int kDefaultTheme     = 2;    // AMOLED
 
     class ThemeManager {
     public:
@@ -131,12 +132,14 @@ namespace sl::menu::ui {
         // What the screens draw in: the chosen theme, unless a layout that brings
         // its own colours (Blades) has put them in its place for this frame.
         const Theme &Current() const { return m_override ? *m_override : At(m_current); }
+        const Theme *Overridden() const { return m_override; }
         void         Override(const Theme *t) { m_override = t; }   // not saved; null = the theme itself
         const Theme &At(int i) const;
         bool         IsCustom(int i) const { return i >= BuiltinThemeCount && i < Count(); }
 
         // A custom theme by *global* index (must satisfy IsCustom).
         Theme &CustomAt(int i) { return m_custom[i - BuiltinThemeCount]; }
+        const Theme &CustomAt(int i) const { return m_custom[i - BuiltinThemeCount]; }
 
         // Append a new custom theme (a copy of the current one). Returns its
         // global index.
@@ -149,10 +152,10 @@ namespace sl::menu::ui {
     private:
         Theme m_builtin[BuiltinThemeCount];
         std::vector<Theme> m_custom;
-        int   m_current = 2; // default AMOLED - live preview cursor, moves as the Themes list is browsed
+        int   m_current = kDefaultTheme; // live preview cursor, moves as the Themes list is browsed
         // Save() is const (it only writes to disk) but still needs to record
         // that m_current is now the applied theme, hence mutable.
-        mutable int m_applied = 2; // last theme actually confirmed (Save()'d) - what AddCustom() should copy
+        mutable int m_applied = kDefaultTheme; // last theme actually confirmed (Save()'d) - what AddCustom() should copy
         const Theme *m_override = nullptr;
 
         void InitBuiltins();

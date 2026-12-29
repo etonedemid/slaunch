@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <sl/menu/qext/Sys.hpp>
 // Shared implementation detail for the Menu.cpp / Menu_*.cpp split: row-id
 // enums, per-layout constants and small helpers that used to live in
@@ -14,6 +15,7 @@
 // siblings via a quoted "Menu_Internal.hpp", not from include/.
 
 #include <sl/menu/ui/Menu.hpp>
+#include <sl/menu/ui/Wrap.hpp>
 #include <sl/menu/net/Http.hpp>
 #include <sys/stat.h>
 #include <cstdio>
@@ -34,7 +36,7 @@ namespace sl::menu::ui {
     inline constexpr const char *kCustomArtExts[] = { "png", "jpg", "jpeg", "bmp" };
     // -1 until looked at; the folder is only stat'ed once, and ApplyArtFile
     // sets it when it makes the folder. ponytail: one made by hand needs a restart.
-    inline int g_custom_art_any = -1;
+    inline std::atomic<int> g_custom_art_any{ -1 };
     inline std::string CustomArt(u64 id, const char *name) {
         if (g_custom_art_any < 0) { struct stat st {}; g_custom_art_any = stat(kCustomArtDir, &st) == 0; }
         if (!g_custom_art_any || id == 0) return {};
@@ -62,13 +64,14 @@ namespace sl::menu::ui {
     // has; a stale hand-counted number there silently makes the last row
     // untappable.
     enum { TH_Themes = 0, TH_UiMode, TH_TextPos, TH_ListIcons,
-           TH_IconPack, TH_Antialias, TH_ShelfStyle, TH_MetroColors, TH_NxeTint, TH_NxeIcon, TH_Mii, TH_ShelfVert, TH_Backdrop, TH_TileCols, TH_TileRows,
-           TH_TdbRegion, TH_Sgdb, TH_SgdbKey, TH_FlowSet, TH_Wrap,
+           TH_IconPack, TH_Antialias, TH_ShelfStyle, TH_MetroColors, TH_NxeTint, TH_NxeIcon, TH_EntTheme, TH_EntSky, TH_EntFilter, TH_EntDither,
+           TH_LnColors, TH_LnSize, TH_LnCorners, TH_LnButtons, TH_LnNames, TH_Mii, TH_ShelfVert, TH_Backdrop, TH_TileCols, TH_TileRows,
+           TH_TdbRegion, TH_Sgdb, TH_SgdbKey, TH_FlowSet, TH_LaunchAnim, TH_Wrap,
            TH_Hints, TH_Counter, TH_RetroArch, TH_Collections, TH_ShowHidden, TH_Fonts,
            TH_Language, TH_Music,
            TH_Widgets, TH_Entries,
            TH_Sleep, TH_SleepTv, TH_AskUser, TH_AutoUser, TH_Lock, TH_Passcode,
-           TH_Welcome, TH_Updates, TH_Online, TH_Players, TH_DiscordAlerts, TH_DiscordGame, TH_DiscordSound, TH_DiscordRpc, TH_Usb,
+           TH_Welcome, TH_Updates, TH_Online, TH_DiscordAlerts, TH_DiscordGame, TH_DiscordSound, TH_DiscordRpc, TH_Usb,
            TH_Import, TH_About, TH_Back, TH_Count };
 
     enum { EF_Background = 0, EF_Wallpaper, EF_WallpaperDim, EF_WallpaperBlur,
@@ -87,7 +90,8 @@ namespace sl::menu::ui {
 
     // Music player layout, shared by DrawMusic and its touch handler.
     inline constexpr int kMuArtX = 80, kMuArtY = 110, kMuArt = 300;
-    inline constexpr int kMuListX = 460, kMuListY = 100, kMuRowH = 44, kMuRows = 10;
+    inline constexpr int kFmRowH = 44;   // Files: row to row
+    inline constexpr int kMuListX = 460, kMuListY = 112, kMuRowH = 44, kMuRows = 10;
     inline constexpr int kMuBarY = 612;
 
     // Return true when row *r* belongs to the wallpaper-effects block.
@@ -121,6 +125,8 @@ namespace sl::menu::ui {
     inline bool IsRibbonRow(int r) {
         return r >= EF_RibbonLines && r <= EF_FxCam;
     }
+    // Colour picker: the first slider's y and the way from one to the next.
+    inline constexpr int kPickSlidersY = 360, kPickSliderH = 68;
     // Return true when the wallpaper path names a video file (played back by
     // gfx::VideoPlayer) rather than a still image. v1 scope is H.264 in an
     // .mp4 container - see scripts/build-ffmpeg.sh.
@@ -262,6 +268,9 @@ namespace sl::menu::ui {
     // only way back on a screen a touch-only session can otherwise get stuck
     // on (the cover picker, Network - neither has a tappable row of its own
     // that means "back"), so turning hints off must not remove it.
+    inline constexpr int kLnRuleY  = 648;      // Line: the rule over its legend,
+    inline constexpr int kLnCap    = 26;       // a button in it
+    inline constexpr int kLnTopY   = 96;       // and the one under a screen's title
     inline constexpr int kBackTapX = 16, kBackTapY = kHintY - 28;
     inline constexpr int kBackTapW = 150, kBackTapH = 56;
 
@@ -269,9 +278,9 @@ namespace sl::menu::ui {
     // divides by these to move the content at the same rate as the finger, and
     // the hit-tests invert them, so they have to be the numbers the renderers
     // actually use.
+    inline constexpr int kEntPitch    = 280;   // Entropy: game to game
     inline constexpr int kListSpacing = 48;    // List/Cover: row to row
     inline constexpr int kListCenterY = 360;   // vertical centre of the carousel
-    inline constexpr int kLinePitch   = 210;   // Line: cover centre to cover centre
     // Tiles, on the unit grid a Windows 8 / Windows Phone start screen uses: one
     // square unit, a fixed gap, and wider tiles built from whole units so every
     // edge lines up however they are mixed.
@@ -439,6 +448,11 @@ namespace sl::menu::ui {
     inline constexpr float kFlowFlingMin  = 0.8f;
     inline constexpr float kFlowFlingStop = 0.15f;
 
+    // What stands in the big row of a home screen with two: Line's and Entropy's.
+    inline bool UpperRow(ItemKind k) {
+        return k == ItemKind::Game || k == ItemKind::Homebrew || k == ItemKind::Collection;
+    }
+
     inline SDL_Color WithAlpha(SDL_Color c, Uint8 a) { return SDL_Color{ c.r, c.g, c.b, a }; }
 
     // The plate behind a system icon. Its opacity is the theme's setting scaled
@@ -562,6 +576,19 @@ namespace sl::menu::ui {
         inline constexpr int kKbSpecialRow  = 4;
         inline constexpr int kKbSpecialCols = 5;
 
+        // The last character of UTF-8 text, whole.
+        inline void PopChar(std::string &s) {
+            while (!s.empty() && ((unsigned char)s.back() & 0xC0) == 0x80) s.pop_back();
+            if (!s.empty()) s.pop_back();
+        }
+        // UTF-8 text cut to at most n bytes, never inside a character.
+        inline std::string CutUtf8(std::string s, size_t n) {
+            if (s.size() <= n) return s;
+            while (n > 0 && ((unsigned char)s[n] & 0xC0) == 0x80) n--;
+            s.resize(n);
+            return s;
+        }
+
         inline int KbRowLen(int row) {
             if (row < 4) return (int)strlen(kKbRows[row]);
             return kKbSpecialCols; // special row
@@ -574,7 +601,7 @@ namespace sl::menu::ui {
                        OptAddWidget, OptAddWidgetMenu, OptSubBack,
                        OptRemoveWidget, OptCollMenu, OptCollToggle,
                        OptCollNew, OptCollRename, OptCollDelete, OptHide,
-                       OptAddHomebrew, OptCustomMenu, OptTileMenu, OptMoreMenu,
+                       OptAddHomebrew, OptEntFilter, OptEntDither, OptCustomMenu, OptTileMenu, OptMoreMenu,
                        OptArtFile, OptArtReset,
                        OptMiiPick, OptSwitchUser, OptMiiEdit, OptUserPage,
                        OptUninstall };
@@ -684,14 +711,11 @@ namespace sl::menu::ui {
     // Dispatching a launch exits the applet, so an animation cannot simply be
     // played "on the way out" - there are no frames after the action is
     // returned. The action is therefore held here, the menu keeps rendering,
-    // and the host collects it through TakePendingAction once the bounce is
-    // done. Flow only: it is the one layout with a single object big enough on
-    // screen for the movement to read.
-        inline constexpr u64 kLaunchMs = 380;      // whole bounce
+    // and the host collects it through TakePendingAction once it is done.
+    // Menu_Launch.cpp has the layouts' animations; this is Flow's bounce.
         inline constexpr float kLaunchDip  = 0.88f;  // anticipation, before the spring
         inline constexpr float kLaunchPeak = 1.34f;  // how far it comes toward you
         inline constexpr float kLaunchDipEnd = 0.28f; // fraction spent dipping
-        inline constexpr float kLaunchFadeAt = 0.45f; // fade to black starts here
 
         // Dip, then spring. The dip is a quarter sine so it eases into the low
         // point; the spring is an ease-out cubic so it leaves fast and settles.
@@ -724,7 +748,9 @@ namespace sl::menu::ui {
         // Cells: case-front 2:3 for covers (icons sit square inside them), and
         // 16:9 for backgrounds, the shape of the Deck tile that crops them.
         struct PickGrid { int cols, w, h; };
-        inline PickGrid PickGridOf(bool hero) { return hero ? PickGrid{ 3, 380, 214 } : PickGrid{ 6, 170, 255 }; }
+        // `low`: Entropy's window, which ends above the legend.
+        inline PickGrid PickGridOf(bool hero, bool low) { return hero ? PickGrid{ 3, 380, 214 } : low ? PickGrid{ 6, 160, 240 } : PickGrid{ 6, 170, 255 }; }
+        inline int PickTop(bool low) { return low ? 122 : kPickTop; }
 
         inline int PickCellX(const PickGrid &g, int col) {
             const int total = g.cols * g.w + (g.cols - 1) * kPickGapX;
@@ -752,6 +778,39 @@ namespace sl::menu::ui {
         struct LogLine { bool head; const char *text; };
         // Newest first. Headers are version tags; the rest are one-line summaries.
         inline const LogLine kChangelog[] = {
+            { true,  "v2.6.1" },
+            { false, "New layout, Entropy: the desktop of that name on the HOME Menu's arrangement, with its themes, wallpapers and pixel letters; Theming picks the theme, one of them follows slaunch's own, and the icons' colour filter and dithering switch off there or under X > More" },
+            { false, "Line is now the HOME Menu's arrangement: your account and the clock on top, a row of large icons, and the system's entries as buttons under it; Theming sets its colours (the theme's, white or black), the icons' size and corners, the buttons' shape and where names stand" },
+            { false, "Starting a game has an animation in every layout, after the system it is built on, and coming back plays it backwards out of the game's last picture; Theming > Launch animation turns both off" },
+            { false, "Every menu wears its layout's look: settings, lists, options, questions, the keyboard, music, album, files and the rest" },
+            { false, "Entropy can stand on your theme's own background: Theming > Wallpaper" },
+            { false, "Theming no longer reads the card for every frame, and every layout draws in fewer steps, so the menu stays smooth" },
+            { false, "Metro and Blades show your account picture again" },
+            { false, "PlayStation Vita games installed in Vista get a folder of their own (a column in XMB) and start straight from it; opening Vista from Homebrew works too" },
+            { false, "Nextendo has shut down, so its player counts and Theming > Nextendo players are gone" },
+            { false, "A full card, a crash or a flat battery no longer empties your settings, collections or themes: slaunch saves the new file first, then swaps it in" },
+            { false, "Touch opens options, answers dialogs, uses Metro's Guide and presses the button hints; in lists, tap to pick, drag to scroll and swipe a setting sideways to change it" },
+            { false, "Deleting a theme, forgetting a Bluetooth device and signing out of Discord ask first" },
+            { false, "Files deletes or renames the file it asked about, even when others arrive over USB meanwhile" },
+            { false, "Files never clears away the original of a file it could not copy in full, and says so when it could not delete everything" },
+            { false, "Setup by touch: tap a theme to pick it, tap the switch to flip it" },
+            { false, "Search ignores accents, finds words in any order, and finds menu entries like Files and Music too" },
+            { false, "Flow puts RetroArch games in their own system's box, with the box art over the front: a CD case for PlayStation, a carton for Game Boy" },
+            { false, "Box art keeps its shape on tiles and folders, and many folders on one page no longer reload their pictures without end" },
+            { false, "Folders show their games' covers in a cover's own shape in Flow and the tall Shelf, and Flow no longer flashes tiny in a corner while it loads them" },
+            { false, "Flow continues the cover art round the sides of the box; Theming > Flow layout > Cover art on box sides turns it off (thanks to la-lo-go)" },
+            { false, "Flow prints a game's name on its box when it has no picture" },
+            { false, "Flow: tapping the games left of the first one on an endless row picks them" },
+            { false, "Open options and a game you are moving stay on that game when the list refreshes" },
+            { false, "X on a game > Uninstall removes it with its update and DLC and keeps its saves; slaunch asks first (thanks to la-lo-go)" },
+            { false, "X on a game > Customize > Choose background picks its wide art from the eShop or SteamGridDB; chosen covers now survive clearing the covers folder (thanks to la-lo-go)" },
+            { false, "slaunch fetches art for your whole library in the background, starting with the games near the one you are on (thanks to la-lo-go)" },
+            { false, "Backgrounds no longer show bands of colour on a TV (thanks to la-lo-go)" },
+            { false, "Random game shows each game's icon as it rolls, and no longer smears its text in Blades" },
+            { false, "Music skips a file it cannot play instead of stopping there" },
+            { false, "Long option lists scroll in Metro, Blades and NXE instead of running off the screen" },
+            { false, "Japanese and Chinese notes wrap, and long translations and track names are no longer cut short" },
+            { false, "This list wraps long lines instead of cutting them off" },
             { true,  "v2.6.0" },
             { false, "Moving from uLaunch, CardsNX or HomeNX? slaunch offers to bring over your folders, order, names, hidden games, homebrew, icons, covers and wallpapers" },
             { false, "Theming > Bring over a setup brings it over again any time, and can clear up after the old menu" },
@@ -1013,6 +1072,38 @@ namespace sl::menu::ui {
         };
         inline constexpr int kChangelogN = (int)(sizeof(kChangelog) / sizeof(kChangelog[0]));
         inline constexpr int kAboutTop = 300, kAboutRowH = 34, kAboutVisible = 9;
+
+    // The number behind an editor row, and how left and right move it.
+    struct EditorNumber {
+        int        *value = nullptr;   // null: the row holds no number
+        int         lo = 0, hi = 0, step = 1;
+        bool        wraps = true;      // past one end comes the other
+        const char *unit = "";
+        void Step(int dir) const {
+            const int v = *value;
+            if (dir > 0) *value = v < hi ? std::min(v + step, hi) : wraps ? lo : hi;
+            else         *value = v > lo ? std::max(v - step, lo) : wraps ? hi : lo;
+        }
+    };
+    inline EditorNumber EditorNumberOf(Theme &c, int row) {
+        Theme::FxParams &fx = c.Fx();
+        switch (row) {
+            // These three stop at their ends: from "opaque" straight to
+            // "invisible", or from one edge of the screen to the other, is
+            // never what you meant.
+            case EF_IconBgAlpha:     return { &c.icon_bg_alpha, 0, 255, 16, false };
+            case EF_FxCam:           return { &fx.cam,       5, 200, 5, false, "%" };
+            case EF_FxX:             return { &fx.x,         0, 100, 2, false, "%" };
+            case EF_WallpaperBlurRadius: return { &c.wallpaper_blur_radius, 2, 32, 2 };
+            case EF_RibbonLines:     return { &fx.lines,     1, 40 };
+            case EF_RibbonThickness: return { &fx.thickness, 1, 20 };
+            case EF_RibbonAmplitude: return { &fx.amplitude, 5, 60 };
+            case EF_RibbonSeed:      return { &fx.seed,      0, 99 };
+            case EF_RibbonLayers:    return { &fx.layers,    1, 12 };
+            case EF_RibbonYCenter:   return { &fx.y, -400, 1120, 10 };
+        }
+        return {};
+    }
 
     // Theme-editor rows (EF_*) and their visibility predicates live near the top
     // of the file; the touch code needs them. This is just the colour lookup.
@@ -1435,7 +1526,7 @@ void main() {
             const int W = gfx::Gfx::Width, H = gfx::Gfx::Height;
             const float now = (float)armGetSystemTick() / (float)armGetSystemTickFreq();
 
-            int   count = t.Fx().lines * 12;  if (count > 480) count = 480;
+            int   count = std::clamp(t.Fx().lines, 0, 40) * 12;
             if (count < 12) count = 12;
             const float maxSz  = 1.0f + (float)t.Fx().thickness * 0.25f;
             const float tspeed = (float)t.Fx().amplitude * 0.05f;
@@ -2223,6 +2314,7 @@ void main() {
         // so the row read as a wall of spines with one cover in it; at ~34 they
         // stay legible as boxes and you can see what is coming next.
         inline float gFlowAngle    = 0.60f;  // radians (~34 deg)
+        inline bool  gFlowArtSides = true;   // the cover runs on round the sides (flow_sides)
         inline constexpr float kFlowFloor    = -kFlowHalf;   // reflection plane
         inline float gFlowY        = 0.12f;  // row lifted a little off centre
         inline float gFlowDepth    = 0.030f; // half-thickness of the case
@@ -2341,14 +2433,15 @@ void main() {
 
         // Corners of a cover at (x, z) swung by angle, in view space, ordered
         // top-left, top-right, bottom-right, bottom-left.
+        // y is the box's middle: the shelf's own, or lower for a shorter box.
         inline void FlowCorners(float x, float z, float angle, float halfW, float halfH,
-                         float out[4][3]) {
+                         float out[4][3], float y = gFlowY) {
             const float ca = cosf(angle), sa = sinf(angle);
             const float lx[4] = { -halfW,  halfW,  halfW, -halfW };
             const float ly[4] = {  halfH,  halfH, -halfH, -halfH };
             for (int i = 0; i < 4; i++) {
                 out[i][0] = x + lx[i] * ca;
-                out[i][1] = gFlowY + ly[i];
+                out[i][1] = y + ly[i];
                 out[i][2] = z - lx[i] * sa;
             }
         }
@@ -2358,11 +2451,11 @@ void main() {
         // built by the same code, differing only in which plane they lie in.
         inline void FlowFace(float x, float z, float angle,
                       float lx0, float lz0, float lx1, float lz1,
-                      float halfH, float out[4][3]) {
+                      float halfH, float out[4][3], float y = gFlowY) {
             const float ca = cosf(angle), sa = sinf(angle);
             auto put = [&](int i, float lx, float lz, float ly) {
                 out[i][0] = x + lx * ca + lz * sa;
-                out[i][1] = gFlowY + ly;
+                out[i][1] = y + ly;
                 out[i][2] = z - lx * sa + lz * ca;
             };
             put(0, lx0, lz0,  halfH);   // TL
@@ -2376,11 +2469,11 @@ void main() {
         // back of a case do not, so they need this.
         inline void FlowPanel(float x, float z, float angle,
                        float lx0, float lx1, float ly0, float ly1, float lz,
-                       float out[4][3]) {
+                       float out[4][3], float y = gFlowY) {
             const float ca = cosf(angle), sa = sinf(angle);
             auto put = [&](int i, float lx, float ly) {
                 out[i][0] = x + lx * ca + lz * sa;
-                out[i][1] = gFlowY + ly;
+                out[i][1] = y + ly;
                 out[i][2] = z - lx * sa + lz * ca;
             };
             put(0, lx0, ly1);   // TL

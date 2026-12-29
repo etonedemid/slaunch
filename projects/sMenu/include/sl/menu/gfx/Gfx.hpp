@@ -47,6 +47,10 @@ namespace sl::menu::gfx {
         void FillRectGradientV(int x, int y, int w, int h, SDL_Color top, SDL_Color bottom);
         // Triangles, 3 vertices each, textured by tex (blended).
         void DrawGeometry(SDL_Texture *tex, const SDL_Vertex *v, int n);
+        // Drawing into a texture of your own (made with TEXTUREACCESS_TARGET), in
+        // its own pixels. PushTarget returns what to hand PopTarget afterwards.
+        SDL_Texture *PushTarget(SDL_Texture *t);
+        void         PopTarget(SDL_Texture *prev);
         void FillTriangle(int x0, int y0, int x1, int y1, int x2, int y2, SDL_Color c);
 
         // Many rects, one colour, one draw call. The backgrounds build a shape
@@ -74,6 +78,7 @@ namespace sl::menu::gfx {
 
         // Images
         SDL_Texture *LoadImage(const char *path);   // nullptr on failure
+        SDL_Texture *SurfaceImage(SDL_Surface *s);  // the same from one decoded already, which it frees
         // The picture in grey (its own light and shade kept), drawn in `tint`.
         SDL_Texture *LoadImageTinted(const char *path, SDL_Color tint);
         // A full-screen still wallpaper, from a pre-scaled copy in the card's
@@ -91,9 +96,9 @@ namespace sl::menu::gfx {
         // source (used for grid/line app icons). Falls back to the full image if
         // a render target can't be made.
         SDL_Texture *LoadImageScaled(const char *path, int w, int h);
-        // Same decode and rescale, left as an RGBA8888 surface for the caller
-        // to upload into a texture it already owns (IconCache's pool).
-        SDL_Surface *LoadSurfaceScaled(const char *path, int w, int h);
+        // Same rescale, left as an RGBA8888 surface for the caller to upload
+        // into a texture it already owns (IconCache's pool). Frees raw.
+        static SDL_Surface *ScaleSurface(SDL_Surface *raw, int w, int h);
         // Same, from an encoded image already in memory (e.g. embedded cover art).
         SDL_Texture *LoadImageScaled(const void *data, size_t len, int w, int h);
         // Same job, scale-to-cover instead of LoadImageScaled's stretch-to-fit:
@@ -134,6 +139,8 @@ namespace sl::menu::gfx {
         void         DrawImageTinted(SDL_Texture *tex, int x, int y, int w, int h,
                                      SDL_Color c, Uint8 alpha = 255);
         // Part of a texture (src in its own pixels) into dst, colour-modulated by c.
+        // The screen's own pieces of a full-screen picture, in one draw call.
+        void         DrawPieces(SDL_Texture *tex, const SDL_Rect *r, int n);
         void         DrawRegion(SDL_Texture *tex, const SDL_FRect &src, const SDL_FRect &dst,
                                 SDL_Color c = { 255, 255, 255, 255 }, Uint8 alpha = 255);
         // A band between two curves, in ONE draw call: n samples in order along
@@ -194,6 +201,15 @@ namespace sl::menu::gfx {
         void ClearContentFont();                // revert to system font
         bool HasContentFont() const { return m_altLoaded; }
         void UseDefaultFont(bool v) { m_useDefault = v; }
+        // A layout with letters of its own: they stand in for the four sizes,
+        // on every screen that does not ask for the default font. nullptr ends it.
+        // Draws only inside r; null: everywhere again. The full-screen shader
+        // passes know nothing of it, so meanwhile they give way to SDL's drawing.
+        void Clip(const SDL_Rect *r);
+        bool Clipped() const { return m_clipped; }
+        void SetLayoutFont(const char *path, const int *pts = nullptr) { m_layoutFont = path; m_layoutPts = pts; }
+        // Nothing rounded and no soft shadows: Card draws plain boxes.
+        void SetSquare(bool v) { m_square = v; }
 
         // ---- extra faces ----------------------------------------------------
         // A typeface at any point size, outside the four FontSize slots, for a
@@ -210,6 +226,9 @@ namespace sl::menu::gfx {
         // Turned a quarter clockwise, reading top to bottom from (x, y): the
         // left edge of the box it fills is x, its top is y.
         void TextDown(TTF_Font *f, int x, int y, SDL_Color c, const char *text, bool up = false);
+        // Text as a texture for a 3D face: white, broken into lines w layout
+        // pixels wide at most. Free with FreeImage.
+        SDL_Texture *TextBlock(FontSize s, const char *text, int w);
         // An image filling w x h, cropped to that shape rather than stretched.
         void DrawImageCrop(SDL_Texture *tex, int x, int y, int w, int h, Uint8 alpha = 255);
 
@@ -227,6 +246,7 @@ namespace sl::menu::gfx {
         // Must be called before Init(). The console always runs at 1.
         void SetSupersample(int n) { m_ss = (n < 1) ? 1 : (n > 4 ? 4 : n); }
         int  Supersample() const { return m_ss; }
+        float TextScale() const { return m_ts; }   // text texture pixels per layout pixel
 
         // Anti-aliasing, by drawing the whole frame into an offscreen surface
         // twice the size and letting the filtered copy-down average it. Must be
@@ -309,7 +329,9 @@ namespace sl::menu::gfx {
 
         // A folder face: up to four textures in a 2x2 (one fills it) on a
         // plate, size x size. Free with FreeImage. nullptr without RT support.
-        SDL_Texture *Mosaic(SDL_Texture *const *src, int n, int size, SDL_Color plate);
+        // aspect: each picture's own width / height, when its texture's is not it.
+        SDL_Texture *Mosaic(SDL_Texture *const *src, int n, int size, SDL_Color plate,
+                            const float *aspect = nullptr);
 
         // Additive halo around a rect. No render target: concentric rects in
         // ADD blending, which at this size reads the same as a real bloom and
@@ -317,12 +339,12 @@ namespace sl::menu::gfx {
         void GlowRect(int x, int y, int w, int h, SDL_Color c, int spread = 12);
 
     private:
+        void         SettleTarget();
         SDL_Texture *ScaleToTexture(SDL_Surface *raw, int w, int h);   // frees raw
         bool FxTexturesWork();
         bool FxTextureSelfTest();
         bool Quad3DGpu(SDL_Texture *tex, const float c[4][3], SDL_Color tint,
                        Uint8 alpha_top, Uint8 alpha_bottom, bool flip_v, const float uv[4]);
-        SDL_Surface *ScaleSurface(SDL_Surface *raw, int w, int h);     // frees raw
         SDL_Surface *CoverSurface(SDL_Surface *raw, int w, int h, float biasY);   // frees raw
         static constexpr const char *kWallCacheDir = "sdmc:/slaunch/cache/wallpaper";
         void SetLogical();   // 1280x720 layout on the current target, if scaled
@@ -357,6 +379,10 @@ namespace sl::menu::gfx {
         TTF_Font     *m_altFonts[(int)FontSize::Count] = {}; // selected content font
         bool          m_altLoaded  = false;
         bool          m_useDefault = false;
+        bool          m_square = false;
+        const char   *m_layoutFont = nullptr;
+        bool m_clipped = false;
+        const int  *m_layoutPts = nullptr;   // its four sizes, when not the usual
         int           m_ss         = 1;        // content scale (text raster, layout)
         // Window pixels per layout pixel: m_ss, or 1.5 when anti-aliasing runs
         // 720p layout in a 1080p window. Glyphs are rasterised at this scale so
@@ -402,7 +428,8 @@ namespace sl::menu::gfx {
         std::unordered_map<std::string, int> m_widthCache;   // TextWidth memo
         // Face(): the faces, their system-font fallbacks (closed after them),
         // and TextDown's rasterised labels. All live until Exit.
-        std::unordered_map<std::string, TTF_Font *> m_faces;
+        struct FaceAt { std::string path; int pt; TTF_Font *font; };
+        std::vector<FaceAt> m_faces;   // a handful, asked for several times per label: no key to build
         std::vector<TTF_Font *> m_faceFallbacks;
         std::unordered_map<TTF_Font *, TTF_Font *> m_fallbackOf;   // face -> its console-font fallback
         std::map<std::pair<TTF_Font *, Uint32>, bool> m_ownGlyph;   // Covering's per-face answers

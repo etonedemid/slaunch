@@ -1,4 +1,5 @@
 #include <sl/menu/hb/Homebrew.hpp>
+#include <sl/menu/cfg/UserCfg.hpp>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -120,9 +121,9 @@ namespace sl::menu::hb {
         void LoadManifest(std::unordered_map<std::string, CacheRec> &m) {
             FILE *fp = fopen(ManifestPath, "r");
             if (!fp) return;
-            char line[FS_MAX_PATH + 320];
-            while (fgets(line, sizeof(line), fp)) {
-                line[strcspn(line, "\r\n")] = '\0';
+            std::string text;
+            while (cfg::ReadLine(fp, text)) {
+                char *line = text.data();
                 char *p = line, *end = nullptr;
                 u64 key = strtoull(p, &end, 10); if (*end != '\t') continue; p = end + 1;
                 char *tab = strchr(p, '\t'); if (!tab) continue;  // path \t name \t mtime

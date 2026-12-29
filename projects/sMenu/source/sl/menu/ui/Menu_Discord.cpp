@@ -985,7 +985,13 @@ namespace sl::menu::ui {
         if (b == Btn::Left)  d.rail = true;
         if (b == Btn::Right) d.rail = false;
         if (b == Btn::Y) s.startQrLogin();      // another account
-        if (b == Btn::X) { s.signOut(); d.built = ~0ull; return Action::None; }
+        if (b == Btn::X) {
+            m_dialog_title  = T("Sign out of Discord?");
+            m_dialog_note.clear();
+            m_dialog_cursor = 1;   // "No" first
+            m_dialog        = Dialog::ConfirmSignOut;
+            return Action::None;
+        }
         if (b == Btn::Minus && s.accounts().size() > 1) {
             s.switchAccount(s.accounts().back().id);   // the current one is listed first
             d.built = ~0ull;
@@ -1576,6 +1582,14 @@ namespace sl::menu::ui {
 
     // Touch: tap what is drawn (last frame's targets), drag to scroll, and in the
     // viewer drag to move, pinch or double-tap to zoom, swipe for the next picture.
+    void Menu::DiscordSignOut() {
+        if (!m_dc) return;
+        m_dc->svc.signOut();
+        m_dc->built = ~0ull;
+    }
+    bool Menu::DiscordDrags() const {
+        return m_dc && !m_album_video_active && m_dc->svc.state() == DiscordService::State::Ready;
+    }
     void Menu::OnTouchDiscord(int phase, int x, int y) {
         DiscordUi &d = *m_dc;
         DiscordService &s = d.svc;

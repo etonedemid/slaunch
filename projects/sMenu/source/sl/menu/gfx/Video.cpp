@@ -24,9 +24,11 @@ namespace sl::menu::gfx {
     namespace {
         // NV12 byte sizes for a given coded size - Y is one byte per pixel,
         // UV is one interleaved U,V byte pair per 2x2 block (half width, half
-        // height, two bytes per sample).
-        size_t YSize(int w, int h)  { return (size_t)w * (size_t)h; }
-        size_t UVSize(int w, int h) { return (size_t)(w / 2) * (size_t)(h / 2) * 2; }
+        // height, two bytes per sample). Odd sizes round up: the last column
+        // and row have chroma too.
+        int    Even(int n)          { return (n + 1) & ~1; }
+        size_t YSize(int w, int h)  { return (size_t)Even(w) * (size_t)Even(h); }
+        size_t UVSize(int w, int h) { return YSize(w, h) / 2; }
 
         void CopyPlane(uint8_t *dst, int dst_stride,
                        const uint8_t *src, int src_stride,
@@ -159,8 +161,8 @@ namespace sl::menu::gfx {
             b.y.resize(YSize(m_width, m_height));
             b.uv.resize(UVSize(m_width, m_height));
 #endif
-            b.y_pitch  = m_width;
-            b.uv_pitch = m_width; // NV12: chroma row is (w/2) U,V pairs = w bytes
+            b.y_pitch  = Even(m_width);
+            b.uv_pitch = Even(m_width); // NV12: chroma row is (w/2) U,V pairs = w bytes
         }
 
 #ifdef SL_QEXT
@@ -405,6 +407,7 @@ namespace sl::menu::gfx {
 #ifdef SL_QEXT
         SwsContext *sws = nullptr;
         AVPixelFormat sws_fmt = AV_PIX_FMT_NONE;
+        int sws_w = 0, sws_h = 0;           // the picture it converts from
         u64 sws_ticks = 0;
         int sws_frames = 0;
 #endif
@@ -500,11 +503,14 @@ namespace sl::menu::gfx {
                     Buf &b = m_buf[write_buf];
 #ifdef SL_QEXT
                     const AVPixelFormat fmt = (AVPixelFormat)src->format;
-                    if (!sws || sws_fmt != fmt) {
+                    // A stream may change its picture's size half way: read by the
+                    // size the header gave, a smaller one is read past its end.
+                    if (!sws || sws_fmt != fmt || sws_w != src->width || sws_h != src->height) {
                         if (sws) sws_freeContext(sws);
                         sws_fmt = fmt;
-                        const bool scaled = m_out_w != m_width || m_out_h != m_height;
-                        sws = sws_getContext(m_width, m_height, fmt, m_out_w, m_out_h, AV_PIX_FMT_RGBA,
+                        sws_w = src->width; sws_h = src->height;
+                        const bool scaled = m_out_w != sws_w || m_out_h != sws_h;
+                        sws = sws_getContext(sws_w, sws_h, fmt, m_out_w, m_out_h, AV_PIX_FMT_RGBA,
                                              scaled ? SWS_FAST_BILINEAR : SWS_POINT, nullptr, nullptr, nullptr);
                         // H.264 at this size is BT.709, limited range, to full-range RGB.
                         const int *cs = sws_getCoefficients(SWS_CS_ITU709);
@@ -514,7 +520,7 @@ namespace sl::menu::gfx {
                         const u64 t0 = armGetSystemTick();
                         uint8_t *dst[4] = { b.rgba.data() };
                         const int dst_ls[4] = { m_out_w * 4 };
-                        sws_scale(sws, src->data, src->linesize, 0, m_height, dst, dst_ls);
+                        sws_scale(sws, src->data, src->linesize, 0, sws_h, dst, dst_ls);
                         publish();
                         sws_ticks += armGetSystemTick() - t0;
                         if (++sws_frames == 120) {
@@ -523,14 +529,17 @@ namespace sl::menu::gfx {
                         }
                     }
 #else
-                    if (src->format == AV_PIX_FMT_NV12) {
+                    // The buffers are the size the file's header gave; a stream
+                    // may change its picture's size half way.
+                    const bool same = src->width == m_width && src->height == m_height;
+                    if (same && src->format == AV_PIX_FMT_NV12) {
                         CopyPlane(b.y.data(), b.y_pitch, src->data[0], src->linesize[0], m_width, m_height);
-                        CopyPlane(b.uv.data(), b.uv_pitch, src->data[1], src->linesize[1], m_width, m_height / 2);
+                        CopyPlane(b.uv.data(), b.uv_pitch, src->data[1], src->linesize[1], Even(m_width), Even(m_height) / 2);
                         publish();
-                    } else if (src->format == AV_PIX_FMT_YUV420P) {
+                    } else if (same && src->format == AV_PIX_FMT_YUV420P) {
                         CopyPlane(b.y.data(), b.y_pitch, src->data[0], src->linesize[0], m_width, m_height);
                         InterleaveUV(b.uv.data(), b.uv_pitch, src->data[1], src->linesize[1],
-                                     src->data[2], src->linesize[2], m_width / 2, m_height / 2);
+                                     src->data[2], src->linesize[2], Even(m_width) / 2, Even(m_height) / 2);
                         publish();
                     }
                     // Any other pixel format (e.g. 10-bit) is dropped - out of
