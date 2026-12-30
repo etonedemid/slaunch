@@ -257,6 +257,9 @@ namespace sl::menu::ui {
         void SetLoading(bool v) { m_loading = v; }
         // Right stick, pushed in every frame by main(). Only Flow reads it.
         void SetRightStick(float x, float y) { m_rstick_x = x; m_rstick_y = y; }
+        // Whether the right stick may move the cursor like the left one: not in
+        // Flow, which uses it to look around and spin the selected box.
+        bool RightStickNavigates() const { return m_ui_mode != UiMode::Flow; }
         // ZL and ZR both held, polled each frame: a second of it blows the
         // layout up (Menu_Boom.cpp).
         void SetTriggers(bool both) { m_trig_held = both; }

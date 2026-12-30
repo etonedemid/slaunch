@@ -1080,6 +1080,12 @@ static void MenuFrame() {
                 return (f < -1.0f) ? -1.0f : (f > 1.0f ? 1.0f : f);
             };
             ui.SetRightStick(norm(rx), norm(ry));
+            // The right stick also moves the cursor, like the left, whenever
+            // nothing else is steering (and the layout does not use it itself).
+            if (dir_v == 0 && dir_h == 0 && ui.RightStickNavigates()) {
+                dir_v = ry < -Deadzone ? -1 : ry > Deadzone ? 1 : 0;
+                dir_h = rx < -Deadzone ? -1 : rx > Deadzone ? 1 : 0;
+            }
             ui.SetTriggers(SDL_GetJoystickButton(joy, JOY_ZL) && SDL_GetJoystickButton(joy, JOY_ZR));
         }
         const u64 now = armGetSystemTick();
