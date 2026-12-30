@@ -35,6 +35,10 @@ int main() {
        Is("Commodore - Amiga", C::Carton, 190, 235) && Is("Commodore - CD32", C::Jewel, 142, 125) &&
        Is("Commodore - 64", C::Carton, 130, 178),
        "discs and cartridges of one maker");
+    bool every = true;
+    for (const char *n : kBoxNames)
+        if ((CaseForSystem(n).kind == C::Switch) != (n == kBoxNames[0])) { every = false; printf("      %s\n", n); }
+    Ok(every, "every box on offer is one CaseForSystem knows");
     Ok(Is("PSP", C::Keep, 105, 177) && Is("ps1", C::Jewel, 142, 125) && Is("SNES", C::Carton, 181, 130) &&
        Is("My N64 games", C::Carton, 185, 130), "short names, any case, among other words");
     Ok(Is("", C::Switch, 105, 170) && Is("Ports", C::Switch, 105, 170) && Is("Friends", C::Switch, 105, 170) &&

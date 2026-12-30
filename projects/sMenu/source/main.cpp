@@ -1204,12 +1204,9 @@ static bool g_HomeFromGame = false;
 
 // The game's last frame. For Metro's Guide it is written beside the path and renamed
 // in, so it is never half there, while the menu keeps the flag file; the others get
-// it in memory. Only where it will be shown, since it costs the HOME press its time.
-static SDL_Surface *CaptureHomeFrame() {
-    remove(smi::HomeFramePath);
-    struct stat st;
-    const bool guide = stat(smi::HomeFrameFlag, &st) == 0;
-    if (!guide && !(g_UI && g_UI->WantsHomeFrame())) return nullptr;
+// it in memory.
+static std::atomic<bool> g_ShotLate{ false };   // HOME went on without it
+static SDL_Surface *CaptureHomeFrame(bool guide) {
     constexpr size_t kMax = 0x80000;   // what the system's own capture uses
     u8 *buf = (u8 *)malloc(kMax);
     if (!buf) return nullptr;
@@ -1220,6 +1217,7 @@ static SDL_Surface *CaptureHomeFrame() {
         rc = capsscCaptureJpegScreenShot(&size, buf, kMax, ViLayerStack_Screenshot, 100'000'000);
         capsscExit();
     }
+    if (g_ShotLate.load()) rc = MAKERESULT(Module_Libnx, LibnxError_Timeout);
     if (R_SUCCEEDED(rc) && size > 64 && size <= kMax && !guide) {
         // Whole, or libjpeg takes the menu down: it begins and ends as a JPEG does.
         bool whole = false;
@@ -1236,6 +1234,44 @@ static SDL_Surface *CaptureHomeFrame() {
     free(buf);
     return frame;
 }
+
+// The system's capture has no say in whether HOME works: asked for on this thread, a
+// call that did not come back would leave the game up and the button dead (issue #40).
+// So another thread asks, and past the deadline HOME does without the picture.
+static Thread g_ShotThread;
+static bool g_ShotRunning = false, g_ShotGuide = false;
+static SDL_Surface *g_ShotFrame = nullptr;
+static bool HomeShotEnded(u64 wait_ns) {
+    if (!g_ShotRunning) return true;
+    if (R_FAILED(waitSingle(waiterForThread(&g_ShotThread), wait_ns))) return false;
+    threadWaitForExit(&g_ShotThread);
+    threadClose(&g_ShotThread);
+    g_ShotRunning = false;
+    return true;
+}
+static SDL_Surface *HomeFrame() {
+    remove(smi::HomeFramePath);
+    struct stat st;
+    g_ShotGuide = stat(smi::HomeFrameFlag, &st) == 0;
+    // Only where it will be shown, since it costs the HOME press its time.
+    if (!g_ShotGuide && !(g_UI && g_UI->WantsHomeFrame())) return nullptr;
+    if (!HomeShotEnded(0)) return nullptr;   // the last one is still out
+    SDL_DestroySurface(g_ShotFrame);         // it came after all, too late
+    g_ShotFrame = nullptr;
+    g_ShotLate = false;
+    if (R_FAILED(threadCreate(&g_ShotThread, [](void *) { g_ShotFrame = CaptureHomeFrame(g_ShotGuide); },
+                              nullptr, nullptr, 0x20000, 0x2C, -2))) return nullptr;
+    if (R_FAILED(threadStart(&g_ShotThread))) { threadClose(&g_ShotThread); return nullptr; }
+    g_ShotRunning = true;
+    if (!HomeShotEnded(400'000'000)) {
+        g_ShotLate = true;
+        BootLog("qext: the game's picture is late, HOME goes on without it");
+        return nullptr;
+    }
+    SDL_Surface *frame = g_ShotFrame;
+    g_ShotFrame = nullptr;
+    return frame;
+}
 // The loader asks for the screen next and runs loop() from then on, but it is some
 // frames, and a look through all the titles, until the screen is the menu's and
 // onOpen comes. The menu has the picture up by then; drawing the home screen first
@@ -1243,7 +1279,7 @@ static SDL_Surface *CaptureHomeFrame() {
 static void OnBeforeHome() {
     const u64 t0 = armGetSystemTick();
     g_HomeFromGame = true;
-    SDL_Surface *frame = CaptureHomeFrame();
+    SDL_Surface *frame = HomeFrame();
     if (!g_Run) { SDL_DestroySurface(frame); return; }
     BootLog("qext: HOME over a game, its picture %s, %d ms", frame ? "taken" : "not taken",
             (int)((armGetSystemTick() - t0) * 1000 / armGetSystemTickFreq()));
@@ -1333,6 +1369,7 @@ int loop(void) {
     return 0;
 }
 void onShutdown(void) {
+    HomeShotEnded(2'000'000'000);   // its code goes with the menu's
     MenuShutdown();
     qext_set_before_home(nullptr);
     if (!g_Unloaded) {     // otherwise already closed

@@ -60,11 +60,15 @@ namespace sl::menu::ui {
     Menu::FlowBox Menu::FlowBoxFor(const MenuItem &it) const {
         FlowBox b;
         b.half_w = gFlowHalfW; b.half_h = kFlowHalf; b.depth = gFlowDepth; b.y = gFlowY;
-        if (it.kind != ItemKind::Homebrew || it.category.empty()) return b;
+        const auto own = m_boxes.empty() ? m_boxes.end() : m_boxes.find(ItemKey(it));
+        b.picked = own != m_boxes.end();
+        if (!b.picked && (it.kind != ItemKind::Homebrew || it.category.empty())) return b;
         float aspect = 0.0f;
         if (const auto a = m_box_aspect.find(it.hb_icon); a != m_box_aspect.end()) aspect = a->second;
         else if (const auto s = m_system_aspect.find(it.category); s != m_system_aspect.end()) aspect = s->second;
-        b.box = SystemCase(it.category);
+        b.box = SystemCase(b.picked ? own->second : it.category);
+        if (b.picked && b.box.kind == GameCase::Switch) return b;
+        if (b.picked && b.box.kind == GameCase::Jewel) aspect = 0.0f;   // a CD case was asked for, not a long box
         if (b.box.kind == GameCase::Switch) {
             if (aspect <= 0.0f) return b;                // unknown, and nothing to go by
             b.box = { GameCase::Carton, 130, 178, 25, 46, 46, 52 };
@@ -1558,6 +1562,7 @@ namespace sl::menu::ui {
             SDL_Texture *gw = nullptr;
             if (std::abs(p) <= kFlowWrapReach + 0.5f || it.app_id == m_suspended) gw = GameWrap(it);
             else if (auto g = m_game_wraps.find(it.app_id); g != m_game_wraps.end()) gw = g->second;
+            if (sold) gw = nullptr;   // that scan is of the Switch's box
             const bool scan_front = gw && TdbFront(it.app_id);
 
             // The reflection's geometry: mirrored about the box's OWN bottom
@@ -1697,15 +1702,26 @@ namespace sl::menu::ui {
                 if (showing_back) return;   // its printing faces away from us
                 if (sold) {
                     // Straight on the case, with nothing printed over it.
-                    auto panel = [&](SDL_Texture *tex, float lx0, float lx1, float inset_y, SDL_Color c) {
+                    auto panel = [&](SDL_Texture *tex, float lx0, float lx1, float inset_y, SDL_Color c, const float *uv = nullptr) {
                         float f[4][3];
                         front_panel(lx0, lx1, inset_y, f);
                         if (flip) { float m[4][3]; mirror(f, m); memcpy(f, m, sizeof(m)); }
-                        m_gfx->DrawQuad3D(tex, f, c, a0, a1, flip);
+                        m_gfx->DrawQuad3D(tex, f, c, a0, a1, flip, 12, uv);
                     };
                     if (hinge > 0.0f)           // the light catching the hinge's edge
                         panel(nullptr, -half_w + hinge * 0.80f, -half_w + hinge * 0.88f, 0.0f, shell(1.9f + 0.6f * prox));
-                    if (cover) { panel(cover, -half_w + hinge, half_w - rim, rim, tint); return; }
+                    if (cover) {
+                        // A box picked by hand is not the one its art was made for:
+                        // the art fills it uncut in one direction, not stretched.
+                        float uv[4] = { 0.0f, 0.0f, 1.0f, 1.0f }, tw = 0, th = 0;
+                        if (box.picked && SDL_GetTextureSize(cover, &tw, &th) && tw > 0 && th > 0) {
+                            const float k = (2.0f * half_w - hinge - rim) / (2.0f * (half_h - rim)) * th / tw;
+                            if (k < 1.0f) { uv[0] = 0.5f - k * 0.5f; uv[2] = 0.5f + k * 0.5f; }
+                            else          { uv[1] = 0.5f - 0.5f / k; uv[3] = 0.5f + 0.5f / k; }
+                        }
+                        panel(cover, -half_w + hinge, half_w - rim, rim, tint, uv);
+                        return;
+                    }
                 }
                 if (cover) {
                     m_gfx->DrawQuad3D(cover, cf, tint, a0, a1, flip);

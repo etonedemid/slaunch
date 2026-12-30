@@ -75,7 +75,7 @@ namespace sl::menu::audio {
 
         // Title themes: sdmc:/slaunch/music/titles holds one file per game,
         // named by its title ID (0100ABCD12345000.mp3) or by its name as the
-        // menu shows it ("Halo.mp3"; case and punctuation do not matter).
+        // menu shows it, or the first words of that ("Halo.mp3"; see ThemeName.hpp).
         // Called every frame with what the cursor rests on (app_id 0 and an
         // empty name for nothing). Once it has rested there a moment, that
         // game's theme fades in and loops while the playlist fades out and
@@ -102,6 +102,7 @@ namespace sl::menu::audio {
 
         bool   m_ok       = false;   // the mixer is open
         bool   m_enabled  = true;
+        bool   m_ended    = false;   // off because the list ran out: themes still play
         int    m_volume   = 55;      // 0..100
         bool   m_shuffle  = false;
         Repeat m_repeat   = RepeatAll;
@@ -116,15 +117,14 @@ namespace sl::menu::audio {
         void ScanThemes();
         std::string ThemeFor(u64 app_id, const std::string &name) const;
         void UpdateThemes();
-        void StopTheme(int fade_ms);
-        void ApplyDuck();
+        void DropTheme();
         static void ThemeTrampoline(void *self);
 
         std::vector<std::pair<std::string, std::string>> m_themes;   // key, path
         MIX_Track  *m_theme_track = nullptr;
         MIX_Audio  *m_theme_audio = nullptr;   // the theme playing now
         std::string m_theme_path;              // ...and its file
-        bool        m_theme_stopping = false;  // fading out; released once it is silent
+        float       m_theme_gain  = 0.0f;      // eased by UpdateThemes; let go of at 0
         u64         m_focus_app   = 0;         // what the cursor is on...
         std::string m_focus_name;
         std::string m_focus_path;              // ...and its theme ("" = none)

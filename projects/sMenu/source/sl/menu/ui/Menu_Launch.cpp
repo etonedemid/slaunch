@@ -67,14 +67,18 @@ namespace sl::menu::ui {
                !m_options_open && m_ota == OtaStep::Off;
     }
     void Menu::StartReturn(SDL_Surface *frame) {
-        if (m_return_pic) { m_gfx->FreeImage(m_return_pic); m_return_pic = nullptr; }
+        SDL_DestroySurface(m_return_shot);
+        m_return_shot = nullptr;
         m_return = Return::Off;
         if (!m_launch_anim || Locked() || m_dialog != Dialog::None || m_options_open || m_ota != OtaStep::Off ||
             m_boom_state != 0 || m_launch_tick != 0) {
             SDL_DestroySurface(frame);
             return;
         }
-        m_return_pic = m_gfx->SurfaceImage(frame);
+        // Not on the graphics card yet: the game still has the screen, and HOME
+        // must not wait for anything the card has left to do.
+        m_return_shot = frame;
+        m_return_new  = true;
         // The cursor goes to what was running, wherever it has been since.
         int at = -1;
         if (m_screen == Screen::Main && !m_move_mode) {
@@ -116,6 +120,12 @@ namespace sl::menu::ui {
     }
     // Before a frame is drawn.
     void Menu::PollReturn() {
+        if (m_return_new) {
+            m_return_new = false;
+            if (m_return_pic) m_gfx->FreeImage(m_return_pic);
+            m_return_pic  = m_gfx->SurfaceImage(m_return_shot);
+            m_return_shot = nullptr;
+        }
         if (m_return_hold) {
             m_return_prev = m_metro_guide_tick = armGetSystemTick();
             m_return_seen = m_launch_from;

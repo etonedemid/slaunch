@@ -604,7 +604,7 @@ namespace sl::menu::ui {
                        OptAddHomebrew, OptEntFilter, OptEntDither, OptCustomMenu, OptTileMenu, OptMoreMenu,
                        OptArtFile, OptArtReset,
                        OptMiiPick, OptSwitchUser, OptMiiEdit, OptUserPage,
-                       OptUninstall };
+                       OptUninstall, OptBoxMenu, OptBox };
     // The art slots a game's own picture can fill (X > Customize), by the
     // file name CustomArt looks for.
     inline constexpr struct { const char *file, *label; } kArtKinds[] = {
@@ -778,6 +778,11 @@ namespace sl::menu::ui {
         struct LogLine { bool head; const char *text; };
         // Newest first. Headers are version tags; the rest are one-line summaries.
         inline const LogLine kChangelog[] = {
+            { true,  "v2.6.2" },
+            { false, "Games can have a theme song: put a file named after the game, or its title ID, in slaunch/music/titles, and it plays while you rest on that game (thanks to maxpain40k)" },
+            { false, "The right stick moves the cursor too, in every layout but Flow (thanks to maxpain40k)" },
+            { false, "Flow: X > Box picks the box a game stands in, from the NES carton to the PSP and PlayStation cases" },
+            { false, "HOME over a game no longer waits for the picture of it that the way back is drawn from" },
             { true,  "v2.6.1" },
             { false, "New layout, Entropy: the desktop of that name on the HOME Menu's arrangement, with its themes, wallpapers and pixel letters; Theming picks the theme, one of them follows slaunch's own, and the icons' colour filter and dithering switch off there or under X > More" },
             { false, "Line is now the HOME Menu's arrangement: your account and the clock on top, a row of large icons, and the system's entries as buttons under it; Theming sets its colours (the theme's, white or black), the icons' size and corners, the buttons' shape and where names stand" },

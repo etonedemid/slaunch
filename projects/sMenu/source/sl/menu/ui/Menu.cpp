@@ -150,6 +150,7 @@ namespace sl::menu::ui {
           m_memtrace_on = (stat("sdmc:/slaunch/config/memtrace.txt", &st) == 0); }
         LoadSysEntries();
         LoadNames();
+        LoadBoxes();
         Phase("config files");
         ScanIconPacks();
         Phase("ScanIconPacks");
@@ -1362,6 +1363,22 @@ namespace sl::menu::ui {
             fclose(hp);
         }
     }
+    // boxes.txt: "key<TAB>box", the box one of kBoxNames.
+    void Menu::LoadBoxes() {
+        m_boxes.clear();
+        FILE *fp = fopen(GetUserConfigPath("boxes.txt").c_str(), "r");
+        if (!fp) return;
+        std::string line;
+        while (cfg::ReadLine(fp, line))
+            if (const size_t tab = line.find('\t'); tab != std::string::npos && tab + 1 < line.size())
+                m_boxes[line.substr(0, tab)] = line.substr(tab + 1);
+        fclose(fp);
+    }
+    void Menu::SaveBoxes() {
+        EnsureUserConfigDir();
+        if (cfg::Writer fp(GetUserConfigPath("boxes.txt")); fp)
+            for (const auto &b : m_boxes) fprintf(fp, "%s\t%s\n", b.first.c_str(), b.second.c_str());
+    }
     void Menu::SaveNames() {
         EnsureUserConfigDir();
         const std::string path = GetUserConfigPath("names.txt");
@@ -1440,6 +1457,7 @@ namespace sl::menu::ui {
         LoadSettings();
         LoadSysEntries();
         LoadNames();
+        LoadBoxes();
         LoadIconPackSetting();
         LoadFlowConfig();
         RebuildItems();
@@ -1968,8 +1986,9 @@ namespace sl::menu::ui {
                 }
             }
             // The Minus menu moves m_cursor onto its own entry, and nothing moves it
-            // back. The row then draws box 0, while A activated that menu entry again.
-            if (b == Btn::A && !m_flow_items.empty() &&
+            // back. The row then draws box 0, while A activated that menu entry again and X
+            // offered its options.
+            if ((b == Btn::A || b == Btn::X) && !m_flow_items.empty() &&
                 std::find(m_flow_items.begin(), m_flow_items.end(), m_cursor) == m_flow_items.end())
                 m_cursor = m_flow_items[0];
             if (b == Btn::Minus) {
@@ -2080,6 +2099,17 @@ namespace sl::menu::ui {
 
         const MenuItem &it = m_items[m_cursor];
         const bool game = it.kind == ItemKind::Game;
+        if (m_options_sub == Sub_Box) {
+            const auto own = m_boxes.find(ItemKey(it));
+            auto row = [&](const char *name, bool on, int arg) {
+                m_options.push_back({ std::string(on ? "[x] " : "[ ] ") + name, OptBox, arg });
+            };
+            row(T("Automatic"), own == m_boxes.end(), -1);
+            for (int i = 0; i < (int)std::size(kBoxNames); i++)
+                row(kBoxNames[i], own != m_boxes.end() && own->second == kBoxNames[i], i);
+            m_options.push_back({ T("Back"), OptSubBack });
+            return;
+        }
         if (m_options_sub == Sub_Customize) {
             m_options.push_back({ T("Rename"), OptRename });
             m_options.push_back({ T("Choose cover"), OptPickCover });
@@ -2164,6 +2194,8 @@ namespace sl::menu::ui {
         if (m_ui_mode != UiMode::Metro)   // whose tiles keep an order of their own
             m_options.push_back({ T("Move"), OptMove });   // any entry can be reordered
         if (m_ui_mode == UiMode::Grid) m_options.push_back({ T("Tile"), OptTileMenu });
+        if (m_ui_mode == UiMode::Flow && (game || it.kind == ItemKind::Homebrew))
+            m_options.push_back({ T("Box"), OptBoxMenu });
         m_options.push_back({ T("More"), OptMoreMenu });
         // Next to last, not last: the cursor wraps, and Up from the top
         // should land on Cancel rather than here.
@@ -2175,6 +2207,7 @@ namespace sl::menu::ui {
         switch (m_options_sub) {
             case Sub_Customize:   return T("Customize");
             case Sub_Tile:        return T("Tile");
+            case Sub_Box:         return T("Box");
             case Sub_More:        return T("More");
             case Sub_Profile:     return m_nickname;
             case Sub_Collections: return T("Collections");
@@ -2378,6 +2411,23 @@ namespace sl::menu::ui {
                               : a == OptTileMenu ? Sub_Tile : Sub_More;
                 BuildOptions();
                 m_options_cursor = 0;
+                return Action::None;
+            }
+            case OptBoxMenu: {
+                m_options_sub = Sub_Box;
+                BuildOptions();
+                m_options_cursor = 0;
+                for (int i = 0; i < (int)m_options.size(); i++)
+                    if (!m_options[i].label.compare(0, 3, "[x]")) m_options_cursor = i;
+                return Action::None;
+            }
+            case OptBox: {
+                const int i = m_options[m_options_cursor].arg;
+                if (i < 0) m_boxes.erase(sel_key);
+                else       m_boxes[sel_key] = kBoxNames[i];
+                SaveBoxes();
+                m_options_sub  = Sub_None;
+                m_options_open = false;   // out of the way of the box
                 return Action::None;
             }
             case OptArtFile:
@@ -3654,16 +3704,20 @@ namespace sl::menu::ui {
         // exactly the kind of race that only shows up on someone else's console.
         if (m_deferred_joined) {
             // Title themes: tell the music which game the cursor rests on. Only
-            // on the HOME screen itself, with nothing open over it and nothing
-            // launching; anywhere else the playlist has the floor.
-            const MenuItem *focus = nullptr;
-            if (m_screen == Screen::Main && !m_options_open && m_launch_tick == 0 &&
-                m_cursor >= 0 && m_cursor < (int)m_items.size()) {
-                const MenuItem &it = m_items[m_cursor];
-                if (it.kind == ItemKind::Game || it.kind == ItemKind::Homebrew) focus = &it;
+            // on the HOME screen itself, with nothing open over it; anywhere else
+            // the playlist has the floor. A game that is starting keeps its theme
+            // until the sound goes, or the playlist would come up for that moment.
+            if (m_launch_tick == 0) {
+                const MenuItem *focus = nullptr;
+                if (m_screen == Screen::Main && !PopupOpen() && !Locked() && m_ota == OtaStep::Off &&
+                    (m_ui_mode != UiMode::Metro || (m_metro_on_item && !m_metro_guide)) &&
+                    m_cursor >= 0 && m_cursor < (int)m_items.size()) {
+                    const MenuItem &it = m_items[m_cursor];
+                    if (it.kind == ItemKind::Game || it.kind == ItemKind::Homebrew) focus = &it;
+                }
+                static const std::string kNone;
+                m_music.SetFocus(focus ? focus->app_id : 0, focus ? focus->name : kNone);
             }
-            static const std::string kNone;
-            m_music.SetFocus(focus ? focus->app_id : 0, focus ? focus->name : kNone);
             m_music.Update();   // advance playback position / roll to the next track
         }
 

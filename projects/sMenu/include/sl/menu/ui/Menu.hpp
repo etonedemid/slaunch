@@ -1017,12 +1017,15 @@ namespace sl::menu::ui {
         SDL_Texture *FlowCover(const MenuItem &it);
         SDL_Texture *FlowArt(const MenuItem &it);
         // An entry's box in Flow: half its size, its middle's height, and what it is.
-        struct FlowBox { float half_w, half_h, depth, y; GameCase box; };
+        struct FlowBox { float half_w, half_h, depth, y; GameCase box; bool picked = false; };
         FlowBox FlowBoxFor(const MenuItem &it) const;
         // The name printed on a box that has no picture at all.
         SDL_Texture *FlowTitle(const MenuItem &it);
         std::unordered_map<std::string, SDL_Texture *> m_flow_titles;
         const GameCase &SystemCase(const std::string &system) const;
+        std::unordered_map<std::string, std::string> m_boxes;   // ItemKey -> the box picked by hand (boxes.txt)
+        void LoadBoxes();
+        void SaveBoxes();
         // Deck's hero tile, keyed and cached the same way (a null entry for a
         // miss included) but a different file and a different crop - see
         // HeroArt's own definition, Menu_Deck.cpp.
@@ -1261,6 +1264,8 @@ namespace sl::menu::ui {
         bool         m_return_hold = false;         // HomePressed, and not OnHomeOpen yet
         int          m_return_frames = 0;
         SDL_Rect     m_return_seen{};
+        SDL_Surface *m_return_shot = nullptr;       // on its way into m_return_pic
+        bool         m_return_new = false;
         SDL_Texture *m_return_pic = nullptr;
         std::string  m_left_key;                    // what was started last
         bool   Launching() const { return m_launch_tick != 0 || m_return == Return::Play; }
@@ -1775,7 +1780,7 @@ namespace sl::menu::ui {
         // Which submenu the overlay is showing instead of the entry's own
         // options. B steps back out of one instead of closing the overlay.
         enum OptSub { Sub_None = 0, Sub_Widgets, Sub_Collections, Sub_Customize, Sub_Tile, Sub_More,
-                      Sub_Profile };   // NXE's profile tile: Mii, account, Mii Edit
+                      Sub_Box, Sub_Profile };   // NXE's profile tile: Mii, account, Mii Edit
         int m_options_sub = Sub_None;
         bool m_options_open   = false;
         int  m_options_cursor = 0;
@@ -2059,6 +2064,7 @@ namespace sl::menu::ui {
         int    m_metro_panel = MP_Home;
         int    m_metro_last[MP_Count] = {};   // focused tile, per panel
         bool   m_metro_hdr   = false;         // the pivot header has focus
+        bool   m_metro_on_item = false;       // the tile in focus is m_cursor's, as last drawn
         static constexpr float kMetroSnap = -1e9f;   // a target can be below 0 (search)
         float  m_metro_cam   = kMetroSnap;    // panel strip scroll; kMetroSnap = jump, no slide
         float  m_metro_hdr_x = 0.0f;

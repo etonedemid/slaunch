@@ -1,4 +1,5 @@
 #include <sl/menu/audio/Music.hpp>
+#include <sl/menu/audio/ThemeName.hpp>
 #include <sl/menu/cfg/UserCfg.hpp>
 #include <string>
 #include <SDL3/SDL.h>
@@ -422,7 +423,7 @@ namespace sl::menu::audio {
             start_seconds = 0.0;
             const int n = (int)m_tracks.size();
             if (dir > 0 && m_index + 1 == n && m_repeat == RepeatOff && !m_shuffle) {
-                m_index = 0; m_pos = 0.0; m_enabled = false;   // that was the end of the list
+                m_index = 0; m_pos = 0.0; m_enabled = false; m_ended = true;   // that was the end of the list
                 return;
             }
             m_index = (m_index + dir + n) % n;
@@ -458,6 +459,7 @@ namespace sl::menu::audio {
                 m_index = 0;                    // end of the list: stop, ready
                 m_pos = 0.0;                    // to start again from the top
                 m_enabled = false;
+                m_ended   = true;
                 MIX_SetTrackAudio(m_track, nullptr);
                 MIX_DestroyAudio(m_music);
                 m_music = nullptr;
@@ -472,6 +474,7 @@ namespace sl::menu::audio {
         if (m_loading.load(std::memory_order_acquire)) return;   // don't race the resume worker
         if (on == m_enabled) return;
         m_enabled = on;
+        m_ended   = false;
         if (!m_ok) { SaveState(); return; }
         if (on) {
             if (m_music && MIX_TrackPaused(m_track)) MIX_ResumeTrack(m_track);
@@ -485,7 +488,7 @@ namespace sl::menu::audio {
     void Music::ApplyVolume() {
         if (!m_ok) return;
         MIX_SetTrackGain(m_track, m_volume / 100.0f * m_duck);
-        if (m_theme_track) MIX_SetTrackGain(m_theme_track, m_volume / 100.0f);
+        if (m_theme_track) MIX_SetTrackGain(m_theme_track, m_volume / 100.0f * m_theme_gain);
     }
 
     // ---------------------------------------------------------------- title themes
@@ -493,22 +496,14 @@ namespace sl::menu::audio {
     namespace {
         constexpr const char *kThemeDir = "sdmc:/slaunch/music/titles";
         constexpr u64 kDwellMs   = 450;   // how long the cursor rests before a theme starts
-        constexpr int kFadeInMs  = 700;
-        constexpr int kFadeOutMs = 450;   // back to the playlist
-        constexpr int kSwapOutMs = 250;   // one theme making way for another
-        constexpr float kDuckSecs = 0.5f; // playlist fade, either way
-
-        // Letters and digits only, lower case: "Need for Speed: Most Wanted"
-        // and "need for speed most wanted.mp3" meet, and so does a title ID
-        // written in either case.
-        std::string NormKey(const std::string &s) {
-            std::string k;
-            for (unsigned char c : s) {
-                if (c >= 'A' && c <= 'Z') k += (char)(c - 'A' + 'a');
-                else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80) k += (char)c;
-            }
-            return k;
-        }
+        // Fades, in seconds.
+        constexpr float kFadeIn  = 0.70f;
+        constexpr float kFadeOut = 0.45f;   // back to the playlist
+        constexpr float kSwapOut = 0.25f;   // one theme making way for another
+        constexpr float kDuck    = 0.50f;   // the playlist's, either way
+        // The mixer keeps a file in memory whole. Past this it is most likely a
+        // recording by the hour, and the menu has its pictures to hold as well.
+        constexpr off_t kThemeMax = 32 << 20;
 
         u64 MsSince(u64 tick) {
             return (armGetSystemTick() - tick) * 1000 / armGetSystemTickFreq();
@@ -524,7 +519,7 @@ namespace sl::menu::audio {
             if (e->d_name[0] == '.' || !HasAudioExt(e->d_name)) continue;
             std::string stem = e->d_name;
             stem = stem.substr(0, stem.find_last_of('.'));
-            m_themes.emplace_back(NormKey(stem), std::string(kThemeDir) + "/" + e->d_name);
+            m_themes.emplace_back(ThemeWords(stem), std::string(kThemeDir) + "/" + e->d_name);
         }
         closedir(d);
         std::sort(m_themes.begin(), m_themes.end());
@@ -537,17 +532,11 @@ namespace sl::menu::audio {
             snprintf(hex, sizeof(hex), "%016lx", (unsigned long)app_id);
             for (const auto &t : m_themes) if (t.first == hex) return t.second;
         }
-        const std::string key = NormKey(name);
-        if (key.empty()) return {};
-        for (const auto &t : m_themes) if (t.first == key) return t.second;
-        // No exact match: a file named after the start of the title ("Halo"
-        // for "Halo: Combat Evolved"), the longest such name winning.
-        const std::pair<std::string, std::string> *best = nullptr;
+        const std::string title = ThemeWords(name), *best = nullptr;
+        size_t most = 0;
         for (const auto &t : m_themes)
-            if (t.first.size() >= 4 && key.compare(0, t.first.size(), t.first) == 0 &&
-                (!best || t.first.size() > best->first.size()))
-                best = &t;
-        return best ? best->second : std::string();
+            if (const size_t fit = ThemeFit(t.first, title); fit > most) { most = fit; best = &t.second; }
+        return best ? *best : std::string();
     }
 
     void Music::SetFocus(u64 app_id, const std::string &name) {
@@ -560,56 +549,34 @@ namespace sl::menu::audio {
 
     void Music::ThemeTrampoline(void *self) {
         Music *m = static_cast<Music *>(self);
-        m->m_theme_loaded = MIX_LoadAudio(g_mixer, m->m_theme_load_path.c_str(), false);
+        struct stat st;
+        if (stat(m->m_theme_load_path.c_str(), &st) == 0 && st.st_size <= kThemeMax)
+            m->m_theme_loaded = MIX_LoadAudio(g_mixer, m->m_theme_load_path.c_str(), false);
         m->m_theme_loading.store(false, std::memory_order_release);
     }
 
-    void Music::StopTheme(int fade_ms) {
-        if (!m_theme_audio || m_theme_stopping) return;
-        m_theme_stopping = true;
-        MIX_StopTrack(m_theme_track, MIX_TrackMSToFrames(m_theme_track, fade_ms));
-    }
-
-    void Music::ApplyDuck() {
-        const u64 now = armGetSystemTick();
-        const float dt = m_duck_tick ? (float)(now - m_duck_tick) / (float)armGetSystemTickFreq() : 0.0f;
-        m_duck_tick = now;
-        // Down while a theme plays, and also while one theme hands over to the
-        // next: if the playlist is already (partly) faded out and the cursor
-        // sits on another game with a theme, it stays out through the swap
-        // instead of surfacing between the two themes.
-        const bool down = (m_theme_audio && !m_theme_stopping) ||
-                          (m_enabled && !m_focus_path.empty() && m_duck < 1.0f);
-        const float before = m_duck;
-        const float step = std::min(1.0f, dt / kDuckSecs);
-        m_duck = down ? std::max(0.0f, m_duck - step) : std::min(1.0f, m_duck + step);
-
-        if (down && m_duck <= 0.0f && MIX_TrackPlaying(m_track)) {
-            MIX_PauseTrack(m_track);            // silent now: hold its place
-            m_paused_for_theme = true;
-        } else if (!down && m_paused_for_theme) {
-            m_paused_for_theme = false;
-            if (m_enabled && m_music && MIX_TrackPaused(m_track)) MIX_ResumeTrack(m_track);
-        }
-        if (m_duck != before) ApplyVolume();
+    void Music::DropTheme() {
+        MIX_StopTrack(m_theme_track, 0);
+        MIX_SetTrackAudio(m_theme_track, nullptr);
+        MIX_DestroyAudio(m_theme_audio);
+        m_theme_audio = nullptr;
+        m_theme_path.clear();
+        m_theme_gain = 0.0f;
     }
 
     void Music::UpdateThemes() {
         if (!m_ok || !m_theme_track) return;
+        const u64 now = armGetSystemTick();   // by the clock, but no slow frame takes a whole fade
+        const float dt = m_duck_tick ? std::min(0.1f, (float)(now - m_duck_tick) / (float)armGetSystemTickFreq()) : 0.0f;
+        m_duck_tick = now;
 
-        // A theme that has gone quiet (faded out, or a file that ended) is let go.
-        if (m_theme_audio && !MIX_TrackPlaying(m_theme_track)) {
-            MIX_SetTrackAudio(m_theme_track, nullptr);
-            MIX_DestroyAudio(m_theme_audio);
-            m_theme_audio = nullptr;
-            m_theme_path.clear();
-            m_theme_stopping = false;
-        }
+        if (m_theme_audio && !MIX_TrackPlaying(m_theme_track)) DropTheme();   // a file that will not loop
 
         // What should be playing: the focused game's theme once the cursor has
         // rested on it, kept while it stays there; nothing while music is off.
+        const bool on = m_enabled || m_ended;
         std::string target;
-        if (m_enabled && !m_focus_path.empty() &&
+        if (on && !m_focus_path.empty() &&
             (m_focus_path == m_theme_path || MsSince(m_focus_tick) >= kDwellMs))
             target = m_focus_path;
 
@@ -620,47 +587,61 @@ namespace sl::menu::audio {
             m_theme_thread_running = false;
             MIX_Audio *a = m_theme_loaded;
             m_theme_loaded = nullptr;
-            if (a && !m_theme_audio && m_theme_load_path == target) {
+            if (m_theme_load_path != target || m_theme_audio) {
+                if (a) MIX_DestroyAudio(a);
+            } else if (!a) {
+                m_focus_path.clear();       // it would not open: let the playlist back in
+            } else {
+                m_theme_audio = a;
+                m_theme_path  = target;
+                m_theme_gain  = 0.0f;
+                ApplyVolume();
                 MIX_SetTrackAudio(m_theme_track, a);
                 const SDL_PropertiesID opts = SDL_CreateProperties();
                 SDL_SetNumberProperty(opts, MIX_PROP_PLAY_LOOPS_NUMBER, -1);
-                SDL_SetNumberProperty(opts, MIX_PROP_PLAY_FADE_IN_MILLISECONDS_NUMBER, kFadeInMs);
-                if (MIX_PlayTrack(m_theme_track, opts)) {
-                    m_theme_audio = a;
-                    m_theme_path  = m_theme_load_path;
-                    m_theme_stopping = false;
-                } else {
-                    MIX_SetTrackAudio(m_theme_track, nullptr);
-                    MIX_DestroyAudio(a);
-                    m_focus_path.clear();   // unplayable: let the playlist back in
-                }
+                if (!MIX_PlayTrack(m_theme_track, opts)) { DropTheme(); m_focus_path.clear(); }
                 SDL_DestroyProperties(opts);
-            } else if (a) {
-                MIX_DestroyAudio(a);
-            } else if (m_theme_load_path == target) {
-                m_focus_path.clear();       // file would not open: let the playlist back in
+            }
+        }
+        if (m_focus_path.empty()) target.clear();
+
+        // Not the mixer's own fades: stopping a track starts its fade from full
+        // volume, however little of the one before it had been heard.
+        const bool wanted = m_theme_audio && target == m_theme_path;
+        const float duck = m_duck, gain = m_theme_gain;
+        if (m_theme_audio) {
+            const float secs = wanted ? kFadeIn : on && !m_focus_path.empty() ? kSwapOut : kFadeOut;
+            m_theme_gain = std::clamp(gain + (wanted ? dt : -dt) / secs, 0.0f, 1.0f);
+            if (!wanted && m_theme_gain <= 0.0f) DropTheme();
+        }
+
+        if (!target.empty() && !m_theme_audio && !m_theme_thread_running) {
+            m_theme_load_path = target;
+            m_theme_loaded = nullptr;
+            m_theme_loading.store(true, std::memory_order_release);
+            if (R_SUCCEEDED(threadCreate(&m_theme_thread, &Music::ThemeTrampoline, this,
+                                         nullptr, 0x20000, 0x3B, -2))) {
+                threadStart(&m_theme_thread);
+                m_theme_thread_running = true;
+            } else {
+                m_theme_loading.store(false, std::memory_order_release);
+                m_focus_path.clear();   // could not start a loader: leave this game silent
             }
         }
 
-        if (target != m_theme_path) {
-            if (m_theme_audio) {
-                StopTheme(target.empty() ? kFadeOutMs : kSwapOutMs);
-            } else if (!target.empty() && !m_theme_thread_running) {
-                m_theme_load_path = target;
-                m_theme_loaded = nullptr;
-                m_theme_loading.store(true, std::memory_order_release);
-                if (R_SUCCEEDED(threadCreate(&m_theme_thread, &Music::ThemeTrampoline, this,
-                                             nullptr, 0x20000, 0x3B, -2))) {
-                    threadStart(&m_theme_thread);
-                    m_theme_thread_running = true;
-                } else {
-                    m_theme_loading.store(false, std::memory_order_release);
-                    m_focus_path.clear();   // could not start a loader: leave this game silent
-                }
-            }
+        // The playlist goes down while a theme plays, and stays down while one
+        // hands over to the next: partly faded out already, and the cursor on
+        // another game with a theme, it does not surface between the two.
+        const bool down = wanted || (on && !m_focus_path.empty() && m_duck < 1.0f);
+        m_duck = std::clamp(duck + (down ? -dt : dt) / kDuck, 0.0f, 1.0f);
+        if (down && m_duck <= 0.0f && MIX_TrackPlaying(m_track)) {
+            MIX_PauseTrack(m_track);            // silent now: hold its place
+            m_paused_for_theme = true;
+        } else if (!down && m_paused_for_theme) {
+            m_paused_for_theme = false;
+            if (m_enabled && m_music && MIX_TrackPaused(m_track)) MIX_ResumeTrack(m_track);
         }
-
-        ApplyDuck();
+        if (m_duck != duck || m_theme_gain != gain) ApplyVolume();
     }
 
     void Music::SetVolume(int vol) {
@@ -771,6 +752,7 @@ namespace sl::menu::audio {
             char *line = text.data();
             int v = 0; double d = 0;
             if (sscanf(line, "enabled=%d", &v) == 1)      m_enabled = (v != 0);
+            else if (sscanf(line, "ended=%d", &v) == 1)   m_ended   = (v != 0);
             else if (sscanf(line, "volume=%d", &v) == 1)  m_volume  = std::min(100, std::max(0, v));
             else if (sscanf(line, "shuffle=%d", &v) == 1) m_shuffle = (v != 0);
             else if (sscanf(line, "repeat=%d", &v) == 1)  m_repeat  = (Repeat)((unsigned)v % RepeatCount);
@@ -788,6 +770,7 @@ namespace sl::menu::audio {
         cfg::Writer fp(StatePath());
         if (!fp) return;
         fprintf(fp, "enabled=%d\n", m_enabled ? 1 : 0);
+        fprintf(fp, "ended=%d\n",   m_ended ? 1 : 0);
         fprintf(fp, "volume=%d\n",  m_volume);
         fprintf(fp, "shuffle=%d\n", m_shuffle ? 1 : 0);
         fprintf(fp, "repeat=%d\n",  (int)m_repeat);

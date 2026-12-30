@@ -119,6 +119,14 @@ namespace sl::menu::ui {
         return {};
     }
 
+    // What X > Box offers: names for CaseForSystem, and what boxes.txt holds.
+    inline constexpr const char *kBoxNames[] = {
+        "Nintendo Switch", "NES", "SNES", "Nintendo 64", "GameCube", "Wii", "Wii U",
+        "Game Boy", "Game Boy Advance", "Nintendo DS", "Nintendo 3DS",
+        "PlayStation", "PlayStation 2", "PlayStation 3", "PSP", "PS Vita",
+        "Master System", "Mega Drive", "Saturn", "Dreamcast", "Xbox", "Xbox 360", "PC (DOS)",
+    };
+
     // The box for this art (width / height, 0 while it is not known). A region
     // had its own shapes, and the art is a scan of the front: a carton takes
     // the art's shape, and tall art on a CD system is a long box.

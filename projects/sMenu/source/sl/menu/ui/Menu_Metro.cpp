@@ -679,6 +679,7 @@ void main() {
         MetroBuild(m_metro_panel, tiles);
         int &cur = m_metro_last[m_metro_panel];
         if (!tiles.empty()) cur = std::clamp(cur, 0, (int)tiles.size() - 1);
+        m_metro_on_item = !tiles.empty() && !m_metro_hdr && tiles[cur].item >= 0;
         const bool spot_focused = !tiles.empty() && !m_metro_hdr &&
                                   tiles[cur].special == MS_Spotlight;
         if (!spot_focused && MsSince(m_metro_spot_tick) > 7000) {
